@@ -1,0 +1,13 @@
+# data and generated outputs (regenerate with the scripts in poc/; see README)
+data/
+results/
+models/*
+!models/cnn_seed0.pt
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# private notes, plans and correspondence: kept locally, not in the repository
+*.md
+!README.md
+*.txt

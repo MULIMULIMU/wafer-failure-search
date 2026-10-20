@@ -1,0 +1,133 @@
+"""Feasibility check for the "fix" step: retrain the CNN with perturbation augmentation.
+
+Same split, rows, architecture, sampler and schedule as the baseline CNN (train_baselines.py);
+the only change is that each training map is, with probability --p-aug, perturbed on the fly
+before it is turned into the 64x64 input. Perturbed maps that fail wafer.validity are replaced
+by the original, so the network is never taught a label the map no longer deserves.
+
+  --knobs all      noise, missed failures, coarsening, both occlusion modes
+  --knobs no_occl  the same without occlusion, so occlusion is a held-out perturbation
+
+Outputs: models/cnn_aug_<knobs>_seed{seed}.pt, results/feasibility/train_<knobs>_seed{seed}.json
+"""
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # scripts run with python -I
+
+import numpy as np
+import pandas as pd
+import torch
+import torchvision.transforms.v2 as T
+from joblib import Parallel, delayed
+from sklearn.metrics import f1_score
+from torch import nn
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+
+import wafer
+from train_baselines import MODELS, SmallCNN, predict_cnn, report
+from wafer import BOUNDS, CLASSES, ROOT
+
+OUT = ROOT / "results" / "feasibility"
+KNOB_SETS = {"all": ("p_add", "p_drop", "coarsen", "occl"), "no_occl": ("p_add", "p_drop", "coarsen")}
+
+
+def random_params(rng, knobs):
+    """Each allowed knob is switched on independently, at a uniform level within BOUNDS."""
+    p = {}
+    if "p_add" in knobs and rng.random() < 0.4:
+        p["p_add"] = rng.uniform(0, BOUNDS["p_add"])
+    if "p_drop" in knobs and rng.random() < 0.4:
+        p["p_drop"] = rng.uniform(0, BOUNDS["p_drop"])
+    if "coarsen" in knobs and rng.random() < 0.3:
+        p["coarsen"] = int(rng.integers(2, BOUNDS["coarsen"] + 1))
+    if "occl" in knobs and rng.random() < 0.4:
+        p.update(occl_center=rng.uniform(0, 360), occl_width=rng.uniform(0, BOUNDS["occl_width"]),
+                 occl_mode=str(rng.choice(wafer.OCCLUSION_MODES)))
+    return p
+
+
+class AugDataset(Dataset):
+    def __init__(self, maps, y, knobs, p_aug):
+        self.maps, self.y, self.knobs, self.p_aug = maps, torch.from_numpy(y), knobs, p_aug
+        self.tensor_aug = T.Compose([T.RandomRotation(180), T.RandomHorizontalFlip()])  # as the baseline
+
+    def __len__(self):
+        return len(self.maps)
+
+    def __getitem__(self, i):
+        # torch gives each worker a different seed every epoch, so augmentation is reproducible
+        rng = np.random.default_rng([torch.initial_seed() % (1 << 32), i])
+        m = self.maps[i]
+        if rng.random() < self.p_aug:
+            pert = wafer.apply(m, random_params(rng, self.knobs), seed=int(rng.integers(1 << 31)))
+            if wafer.validity(m, pert)["valid"]:
+                m = pert
+        return self.tensor_aug(torch.from_numpy(wafer.cnn_input(m))), self.y[i]
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--knobs", choices=KNOB_SETS, default="all")
+    ap.add_argument("--p-aug", type=float, default=0.5)
+    ap.add_argument("--epochs", type=int, default=20)
+    ap.add_argument("--workers", type=int, default=8)
+    args = ap.parse_args()
+    OUT.mkdir(parents=True, exist_ok=True)
+    torch.manual_seed(args.seed)
+    t0 = time.time()
+
+    maps, meta = wafer.load_processed()
+    split = pd.read_csv(wafer.PROCESSED / f"split_seed{args.seed}.csv")  # the baseline's exact rows
+    rows = {s: np.flatnonzero((split["split"] == s) & split["used"]) for s in ("train", "val", "test")}
+    y = meta["y"].to_numpy()
+    X = {s: np.stack(Parallel(n_jobs=-1, batch_size=256)(delayed(wafer.cnn_input)(maps[i]) for i in rows[s]))
+         for s in ("val", "test")}
+    print(f"rows: { {s: len(r) for s, r in rows.items()} }; knobs {KNOB_SETS[args.knobs]}")
+
+    y_tr = y[rows["train"]]
+    counts = np.bincount(y_tr, minlength=len(CLASSES)).astype(float)
+    sample_w = (1.0 / np.sqrt(np.maximum(counts, 1)))[y_tr]
+    g = torch.Generator().manual_seed(args.seed)
+    sampler = WeightedRandomSampler(torch.from_numpy(sample_w), num_samples=len(y_tr), replacement=True, generator=g)
+    ds = AugDataset([maps[i] for i in rows["train"]], y_tr, KNOB_SETS[args.knobs], args.p_aug)
+    dl = DataLoader(ds, batch_size=128, sampler=sampler, num_workers=args.workers, persistent_workers=True)
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = SmallCNN().to(device)
+    opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=2e-3, total_steps=args.epochs * len(dl))
+    loss_fn = nn.CrossEntropyLoss()
+    best, best_state, log = -1.0, None, []
+    for ep in range(args.epochs):
+        model.train()
+        te, total = time.time(), 0.0
+        for xb, yb in dl:
+            xb, yb = xb.to(device), yb.to(device)
+            loss = loss_fn(model(xb), yb)
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            sched.step()
+            total += loss.item() * len(yb)
+        f1 = f1_score(y[rows["val"]], predict_cnn(model, X["val"], device).argmax(1), average="macro")
+        log.append({"epoch": ep, "train_loss": total / len(y_tr), "val_macro_f1": float(f1)})
+        print(f"  epoch {ep:2d} loss {total / len(y_tr):.3f} val macro-F1 {f1:.3f} ({time.time() - te:.0f}s)", flush=True)
+        if f1 > best:  # model selection on clean validation data, as for the baseline
+            best, best_state = f1, {k: v.detach().clone() for k, v in model.state_dict().items()}
+    model.load_state_dict(best_state)
+    name = f"cnn_aug_{args.knobs}"
+    torch.save(model.state_dict(), MODELS / f"{name}_seed{args.seed}.pt")
+    res = report(name, y[rows["test"]], predict_cnn(model, X["test"], device).argmax(1))
+    res.update({"knobs": KNOB_SETS[args.knobs], "p_aug": args.p_aug, "epochs": args.epochs, "log": log,
+                "seconds": time.time() - t0})
+    (OUT / f"train_{args.knobs}_seed{args.seed}.json").write_text(json.dumps(res, indent=1))
+    print(f"done in {time.time() - t0:.0f}s")
+
+
+if __name__ == "__main__":
+    main()
