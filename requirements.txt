@@ -13,3 +13,4 @@ torchvision==0.26.0
 transformers==5.20.0
 accelerate==1.15.0
 pytest==9.1.1
+duckdb==1.5.6

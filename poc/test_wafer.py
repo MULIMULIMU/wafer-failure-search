@@ -345,6 +345,22 @@ def test_escape_penalty_only_counts_defect_wafers():
     assert train_robust.model_name("all", 2, 1.0) == "cnn_aug_all_ew1_m2"
 
 
+def test_agent_log_failure_modes(tmp_path):
+    import json
+    agent_logs = pytest.importorskip("agent_logs")
+    rows = []
+    for step, (improved, tool, on_fail) in enumerate([(False, "", None), (False, "", None), (False, "shrink", False),
+                                                       (True, "shrink", True), (False, "", None)]):
+        rows.append({"method": "agent_v3", "seed": 0, "wafer_id": 7, "step": step, "improved": improved,
+                     "queries": 10, "valid": 8, "duplicates": 1, "tool": tool, "tool_on_failure": on_fail,
+                     "parse_ok": step != 1, "retried": step == 1, "tokens_in": 100, "tokens_out": 20, "seconds": 1.0})
+    path = tmp_path / "agent_steps_seed0_t_agent_v3.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in rows))
+    t = agent_logs.connect(files=[path]).sql(agent_logs.FAILURE_MODES).df().iloc[0]
+    assert (t["decisions"], t["stalls"], t["tool_misuse"], t["tool_calls"], t["format_errors"]) == (5, 1, 1, 2, 1)
+    assert t["invalid_share"] == pytest.approx(0.2)
+
+
 def test_noise_rates(sample_maps):
     m = max(sample_maps, key=lambda x: (x == 1).sum())
     out = wafer.add_noise(m, p_add=0.05, rng=np.random.default_rng(0))
