@@ -88,6 +88,6 @@ The agent uses Qwen3-4B-Instruct-2507 through `transformers` on a local GPU.
 ## Tests and CI
 
 `python -m pytest poc` runs the unit tests (perturbations, validity rules, failure types,
-search budget, shrink tool, agent reply parsing, statistics helpers) and the regression suite.
+search budget, shrink tool, agent reply parsing, regression bookkeeping) and the regression suite.
 GitHub Actions runs them on every push on CPU; tests that need the full dataset skip
 themselves there.
