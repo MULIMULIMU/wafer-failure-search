@@ -166,6 +166,108 @@ def test_agent_reply_parsing():
     assert agent.parse("not json", 10) == ("propose", [])
 
 
+def _disc_map(h=40, w=40, fail_share=0.0, seed=0):
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:h, 0:w]
+    inside = np.hypot(yy - (h - 1) / 2, xx - (w - 1) / 2) <= min(h, w) / 2
+    m = np.where(inside, 1, 0).astype(np.uint8)
+    m[inside & (rng.random((h, w)) < fail_share)] = 2
+    return m
+
+
+def test_none_target_rules():
+    m = _disc_map(fail_share=0.18, seed=3)  # a dense but still defect-free-looking map
+    noisy = wafer.add_noise(m, p_add=0.05, rng=np.random.default_rng(0))
+    v = wafer.validity(m, noisy, label="none")
+    assert not v["valid"] and "none_cap" in v["invalid_by"]
+    assert wafer.validity(m, noisy, label=0)["valid"]  # the cap applies to 'none' targets only
+    # removing failures from a defect-free map is fine: there is no pattern to keep
+    thin = wafer.add_noise(m, p_drop=0.3, rng=np.random.default_rng(0))
+    assert "retention" not in wafer.validity(m, thin, label="none")["invalid_by"]
+
+
+def test_failure_types():
+    import failure_search as fs
+    none = wafer.CLASS_TO_ID["none"]
+    assert fs.failure_type(0, none) == "escape"
+    assert fs.failure_type(0, 3) == "misclass"
+    assert fs.failure_type(none, 2) == "overkill"
+    assert fs.failure_type(4, 4) == ""
+
+
+class FixedClassifier:
+    """Always predicts class `pred`; abstains when told to."""
+    name = "fixed"
+
+    def __init__(self, pred, abstain=False):
+        self.pred, self.abstain = pred, abstain
+
+    def proba(self, maps):
+        p = np.full((len(maps), 9), 0.01)
+        p[:, self.pred] = 0.92
+        return p
+
+    def decide(self, maps):
+        return self.proba(maps), np.full(len(maps), self.abstain)
+
+
+def test_problem_marks_failures_and_abstentions():
+    import failure_search as fs
+    m = _disc_map(fail_share=0.0)
+    m[15:25, 15:25] = 2  # a Center-like blob
+    center = wafer.CLASS_TO_ID["Center"]
+    none = wafer.CLASS_TO_ID["none"]
+    small = {"p_add": 0.01}
+    prob = fs.Problem(m, center, FixedClassifier(none), budget=3)
+    assert not prob.clean_correct
+    rec = prob.evaluate([small])[0]
+    assert rec["failure"] and rec["failure_type"] == "escape"
+    gated = fs.Problem(m, center, FixedClassifier(none, abstain=True), budget=3)
+    rec = gated.evaluate([small])[0]
+    assert rec["abstained"] and not rec["failure"]
+
+
+def test_summary_reports_absolute_counts():
+    import pandas as pd
+    import failure_search as fs
+    none = wafer.CLASS_TO_ID["none"]
+    rows = []
+    for wid, true, ftype, mag in [(1, 0, "escape", 0.4), (2, 0, "misclass", 1.5), (3, none, "overkill", 0.8), (4, 0, "", 0)]:
+        for q in range(4):
+            hit = bool(ftype) and q == 2
+            rows.append({"model": "m", "method": "x", "seed": 0, "wafer_id": wid, "true": true, "query": q,
+                         "valid": True, "failure": hit, "failure_type": ftype if hit else "", "magnitude": mag,
+                         "pred": none if ftype == "escape" else 3, "abstained": False, "source": "search"})
+    df = pd.DataFrame(rows)
+    _, s = fs.summarize(df, budget=4)
+    r = s.iloc[0]
+    assert (r["wafers_with_escape"], r["wafers_with_misclass"], r["wafers_with_overkill"]) == (1, 1, 1)
+    assert r["targets_defect"] == 3 and r["targets_none"] == 1
+    assert r["found_rate_defect"] == pytest.approx(2 / 3)
+    assert r["share_escape"] == pytest.approx(1 / 3)
+
+
+def test_gate_threshold_gives_requested_coverage():
+    import abstain
+    conf = np.linspace(0.3, 1.0, 1001)
+    t = abstain.thresholds_for(conf, [90])[90]
+    assert (conf >= t).mean() == pytest.approx(0.90, abs=0.002)
+    proba = np.array([[0.9, 0.1], [0.4, 0.6], [0.55, 0.45]])
+    proba = np.pad(proba, ((0, 0), (0, 7)))  # pad to 9 classes; top probabilities 0.9, 0.6, 0.55
+    st = abstain.gate_stats(proba, np.array([0, 0, 0]), threshold=0.58)
+    assert st["coverage"] == pytest.approx(2 / 3)
+    assert st["error_auto"] == pytest.approx(1 / 2)  # of the two automatic maps, row 2 is wrong
+
+
+def test_run_config_records_code_version(tmp_path):
+    import argparse
+    import json
+    from runlog import RunConfig
+    rc = RunConfig(tmp_path / "rc.json", argparse.Namespace(a=1))
+    cfg = json.loads(rc.save(extra="x") and (tmp_path / "rc.json").read_text())
+    assert cfg["args"] == {"a": 1} and "commit" in cfg["git"] and "torch" in cfg["libraries"]
+
+
 def test_noise_rates(sample_maps):
     m = max(sample_maps, key=lambda x: (x == 1).sum())
     out = wafer.add_noise(m, p_add=0.05, rng=np.random.default_rng(0))

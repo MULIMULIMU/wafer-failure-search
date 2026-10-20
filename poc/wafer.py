@@ -258,11 +258,28 @@ MAX_FAIL_GROWTH = 0.10  # change the failing-die share by at most 10 percentage 
 MAX_FAIL_CHANGE = MAX_FAIL_GROWTH
 
 
-def validity(m, pert, angle=0.0):
+# v4: a 'none' (defect-free) target may not become denser than defect-free wafers normally are.
+# 20% is the 95th percentile of the failing share among 'none' wafers (median 9.8%); the
+# Random class starts around 29% (5th percentile).
+NONE_MAX_FAIL_SHARE = 0.20
+
+
+def validity(m, pert, angle=0.0, label=None):
+    """Is the perturbed map still a fair test of the original label? `invalid_by` names the
+    first rule that rejects it, so the report can say which rule does the work."""
     ret = fail_retention(m, pert, angle)
     growth = fail_growth(m, pert, angle)
-    return {"retention": ret, "growth": growth,
-            "valid": ret >= MIN_RETENTION and abs(growth) <= MAX_FAIL_CHANGE}
+    share = float((pert == 2).sum() / max((m > 0).sum(), 1))
+    is_none = label in ("none", CLASS_TO_ID["none"])
+    reasons = []
+    if ret < MIN_RETENTION and not is_none:  # a defect-free map has no pattern to lose
+        reasons.append("retention")
+    if abs(growth) > MAX_FAIL_CHANGE:
+        reasons.append("fail_change")
+    if is_none and share > NONE_MAX_FAIL_SHARE:
+        reasons.append("none_cap")
+    return {"retention": ret, "growth": growth, "fail_share": share,
+            "valid": not reasons, "invalid_by": "+".join(reasons)}
 
 
 def remove_small_clusters(m, min_size=2):

@@ -1,11 +1,20 @@
-"""Load the trained baselines behind one interface: proba(list of wafer maps) -> (n, 9) array.
+"""Load the trained models behind one interface.
 
-Names accepted by get_classifiers():
-  svm, cnn                      the baselines (train_baselines.py)
-  cnn_aug_all, cnn_aug_no_occl  CNNs retrained with perturbation augmentation (train_robust.py)
-  <name>_cc<k>                  any of the above behind connected-component denoising with
-                                minimum cluster size k (wafer.remove_small_clusters)
+  proba(maps)   -> (n, 9) class probabilities
+  decide(maps)  -> (proba, abstain): abstain[i] is True when the map is sent to a person
+                   instead of being classified automatically (only gated models abstain)
+
+Names accepted by get_classifier():
+  svm, cnn                       the baselines (train_baselines.py)
+  cnn_m<k>                       baseline recipe with model seed k (train_robust.py --knobs none)
+  cnn_aug_<knobs>[_m<k>]         CNNs retrained with perturbation augmentation (train_robust.py)
+  <name>_cc<k>                   any of the above behind connected-component denoising with
+                                 minimum cluster size k (wafer.remove_small_clusters)
+  <name>_gate<c>                 any of the above, abstaining when its top probability is below
+                                 the threshold that gives c% coverage on clean validation data
+                                 (thresholds in results/training/gates.json, from abstain.py)
 """
+import json
 import re
 
 import joblib
@@ -16,8 +25,20 @@ from joblib import Parallel, delayed
 import wafer
 from train_baselines import MODELS, SmallCNN
 
+GATES = wafer.ROOT / "results" / "training" / "gates.json"
 
-class SVMClassifier:
+
+class Classifier:
+    name = "?"
+
+    def proba(self, maps):
+        raise NotImplementedError
+
+    def decide(self, maps):
+        return self.proba(maps), np.zeros(len(maps), bool)
+
+
+class SVMClassifier(Classifier):
     name = "svm"
 
     def __init__(self, seed=0):
@@ -34,7 +55,7 @@ class SVMClassifier:
         return out
 
 
-class CNNClassifier:
+class CNNClassifier(Classifier):
     def __init__(self, seed=0, device=None, variant="cnn"):
         self.name = variant
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
@@ -50,7 +71,7 @@ class CNNClassifier:
         return np.concatenate(out)
 
 
-class DenoisedClassifier:
+class DenoisedClassifier(Classifier):
     """Remove small failing-die clusters before handing the map to the base classifier."""
 
     def __init__(self, base, min_size):
@@ -61,7 +82,34 @@ class DenoisedClassifier:
         return self.base.proba([wafer.remove_small_clusters(m, self.min_size) for m in maps])
 
 
+class GatedClassifier(Classifier):
+    """Send a map to a person when the base model's top probability is below `threshold`."""
+
+    def __init__(self, base, coverage, threshold):
+        self.base, self.threshold = base, threshold
+        self.name = f"{base.name}_gate{coverage}"
+
+    def proba(self, maps):
+        return self.base.proba(maps)
+
+    def decide(self, maps):
+        p = self.base.proba(maps)
+        return p, p.max(1) < self.threshold
+
+
+def gate_threshold(name, coverage):
+    gates = json.loads(GATES.read_text()) if GATES.exists() else {}
+    key = f"{name}@{coverage}"
+    if key not in gates:
+        raise KeyError(f"no gate threshold for {key}; run abstain.py pick first")
+    return gates[key]
+
+
 def get_classifier(name, seed=0):
+    m = re.fullmatch(r"(.+)_gate(\d+)", name)
+    if m:
+        return GatedClassifier(get_classifier(m.group(1), seed), int(m.group(2)),
+                               gate_threshold(m.group(1), int(m.group(2))))
     m = re.fullmatch(r"(.+)_cc(\d+)", name)
     if m:
         return DenoisedClassifier(get_classifier(m.group(1), seed), int(m.group(2)))
