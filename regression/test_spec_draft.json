@@ -1,0 +1,13 @@
+{
+  "_status": "draft, waiting for approval; rename to test_spec.json once frozen",
+  "S1": {"what": "clean test macro-F1 at most max_drop below the baseline CNN", "max_drop": 0.01},
+  "S2": {"what": "macro-F1 under coarsening", "knob": "coarsen", "level": 2, "min": 0.80},
+  "S3": {"what": "escape rate among automatically classified defect wafers at the given coverage",
+         "coverage": 90, "max": 0.05,
+         "conditions": [["coarsen", 2], ["p_drop", 0.2], ["occl_remove", 0.2]]},
+  "S4": {"what": "per-class F1 under local test escapes", "class": "Near-full", "knob": "occl_pass", "level": 0.2, "min": 0.80},
+  "S5": {"what": "overkill rate (none -> defect)", "max": 0.05,
+         "conditions": [["p_add", 0.05], ["occl_remove", 0.2]]},
+  "S6": {"what": "regression suite: no regressions against the accepted model; clean-set accuracy",
+         "clean_accuracy": {"min": 0.90}}
+}

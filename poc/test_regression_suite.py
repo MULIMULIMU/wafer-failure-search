@@ -2,7 +2,7 @@
 
 Run: python -m pytest poc/test_regression_suite.py -q
 The model checked is $REG_MODEL, or the accepted model recorded in regression/accepted.csv.
-Thresholds come from regression/spec.json, e.g. {"escape_rate": {"max": 0.05}, "clean_accuracy": {"min": 0.9}}.
+Thresholds come from the "S6" entry of regression/test_spec.json (the frozen test specification).
 Every test skips while the suite has not been built.
 """
 import json
@@ -20,7 +20,7 @@ import regression
 
 BUILT = (regression.SUITE / "fixtures.csv").exists() and (regression.SUITE / "fixture_maps.npz").exists()
 ACCEPTED = regression.SUITE / "accepted.csv"
-SPEC = regression.SUITE / "spec.json"
+SPEC = regression.SUITE / "test_spec.json"
 pytestmark = pytest.mark.skipif(not BUILT, reason="regression suite not built (python poc/regression.py build)")
 
 
@@ -61,11 +61,11 @@ def test_no_regressions_against_accepted_model(result):
 
 def test_meets_spec(result):
     if not SPEC.exists():
-        pytest.skip("no test specification yet (regression/spec.json)")
+        pytest.skip("no frozen test specification yet (regression/test_spec.json)")
     _, totals = result
     failed = []
-    for key, rule in json.loads(SPEC.read_text()).items():
-        if key.startswith("_"):
+    for key, rule in json.loads(SPEC.read_text(encoding="utf-8"))["S6"].items():
+        if not isinstance(rule, dict) or key not in totals:
             continue
         value = totals[key]
         if "max" in rule and value > rule["max"]:
