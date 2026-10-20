@@ -49,9 +49,24 @@ KNOB_SETS = {
 }
 
 
-def model_name(knobs, model_seed):
+def model_name(knobs, model_seed, escape_weight=0.0):
     base = "cnn" if knobs == "none" else f"cnn_aug_{knobs}"
+    if escape_weight:
+        base += f"_ew{escape_weight:g}"
     return base + (f"_m{model_seed}" if model_seed else "")
+
+
+NONE = wafer.CLASS_TO_ID["none"]
+
+
+def escape_penalty(logits, y):
+    """Mean probability given to 'none' on defect wafers: pushes against escapes. The confidence
+    gate cannot catch confident escapes (missed failures make a defect wafer look clean), so the
+    second repair round also tries penalising them in training (--escape-weight)."""
+    defect = y != NONE
+    if not defect.any():
+        return logits.new_zeros(())
+    return torch.softmax(logits, 1)[defect, NONE].mean()
 
 
 def random_params(rng, knobs):
@@ -96,10 +111,12 @@ def main():
     ap.add_argument("--p-aug", type=float, default=0.5)
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--escape-weight", type=float, default=0.0,
+                    help="weight of the escape penalty (mean P(none) on defect wafers); 0 = plain cross-entropy")
     args = ap.parse_args()
     if args.knobs == "none":
         args.p_aug = 0.0
-    name = model_name(args.knobs, args.model_seed)
+    name = model_name(args.knobs, args.model_seed, args.escape_weight)
     OUT.mkdir(parents=True, exist_ok=True)
     rc = RunConfig(OUT / f"{name}_run_config.json", args)
     torch.manual_seed(args.model_seed)
@@ -132,7 +149,10 @@ def main():
         te, total = time.time(), 0.0
         for xb, yb in dl:
             xb, yb = xb.to(device), yb.to(device)
-            loss = loss_fn(model(xb), yb)
+            logits = model(xb)
+            loss = loss_fn(logits, yb)
+            if args.escape_weight:
+                loss = loss + args.escape_weight * escape_penalty(logits, yb)
             opt.zero_grad()
             loss.backward()
             opt.step()
