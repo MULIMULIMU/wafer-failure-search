@@ -1,14 +1,19 @@
-"""Feasibility check for the "fix" step: retrain the CNN with perturbation augmentation.
+"""The "fix" step: retrain the CNN with perturbation augmentation.
 
 Same split, rows, architecture, sampler and schedule as the baseline CNN (train_baselines.py);
 the only change is that each training map is, with probability --p-aug, perturbed on the fly
 before it is turned into the 64x64 input. Perturbed maps that fail wafer.validity are replaced
 by the original, so the network is never taught a label the map no longer deserves.
 
-  --knobs all      noise, missed failures, coarsening, both occlusion modes
-  --knobs no_occl  the same without occlusion, so occlusion is a held-out perturbation
+  --knobs all          noise, missed failures, coarsening, both occlusion modes
+  --knobs no_<type>    all but one type (noise, drop, coarsen, occl): leave-one-out, so that
+                       type is a held-out perturbation
+  --knobs none         no perturbation augmentation: the baseline recipe with another model seed
 
-Outputs: models/cnn_aug_<knobs>_seed{seed}.pt, results/feasibility/train_<knobs>_seed{seed}.json
+The data split is fixed by --split-seed; --model-seed only changes initialisation, sampling
+and augmentation draws, so models with different model seeds are comparable.
+Model names: cnn_aug_<knobs>[_m<k>] (cnn[_m<k>] for --knobs none); model seed 0 has no suffix.
+Outputs: models/<name>_seed<split>.pt, results/training/<name>.json and <name>_run_config.json
 """
 import argparse
 import json
@@ -28,11 +33,25 @@ from torch import nn
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 import wafer
+from runlog import RunConfig
 from train_baselines import MODELS, SmallCNN, predict_cnn, report
 from wafer import BOUNDS, CLASSES, ROOT
 
-OUT = ROOT / "results" / "feasibility"
-KNOB_SETS = {"all": ("p_add", "p_drop", "coarsen", "occl"), "no_occl": ("p_add", "p_drop", "coarsen")}
+OUT = ROOT / "results" / "training"
+ALL_KNOBS = ("p_add", "p_drop", "coarsen", "occl")
+KNOB_SETS = {
+    "all": ALL_KNOBS,
+    "no_noise": ("p_drop", "coarsen", "occl"),
+    "no_drop": ("p_add", "coarsen", "occl"),
+    "no_coarsen": ("p_add", "p_drop", "occl"),
+    "no_occl": ("p_add", "p_drop", "coarsen"),
+    "none": (),
+}
+
+
+def model_name(knobs, model_seed):
+    base = "cnn" if knobs == "none" else f"cnn_aug_{knobs}"
+    return base + (f"_m{model_seed}" if model_seed else "")
 
 
 def random_params(rng, knobs):
@@ -71,18 +90,23 @@ class AugDataset(Dataset):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--split-seed", type=int, default=0, help="which data split (split_seed<k>.csv)")
+    ap.add_argument("--model-seed", type=int, default=0, help="initialisation / sampling / augmentation seed")
     ap.add_argument("--knobs", choices=KNOB_SETS, default="all")
     ap.add_argument("--p-aug", type=float, default=0.5)
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--workers", type=int, default=8)
     args = ap.parse_args()
+    if args.knobs == "none":
+        args.p_aug = 0.0
+    name = model_name(args.knobs, args.model_seed)
     OUT.mkdir(parents=True, exist_ok=True)
-    torch.manual_seed(args.seed)
+    rc = RunConfig(OUT / f"{name}_run_config.json", args)
+    torch.manual_seed(args.model_seed)
     t0 = time.time()
 
     maps, meta = wafer.load_processed()
-    split = pd.read_csv(wafer.PROCESSED / f"split_seed{args.seed}.csv")  # the baseline's exact rows
+    split = pd.read_csv(wafer.PROCESSED / f"split_seed{args.split_seed}.csv")  # the baseline's exact rows
     rows = {s: np.flatnonzero((split["split"] == s) & split["used"]) for s in ("train", "val", "test")}
     y = meta["y"].to_numpy()
     X = {s: np.stack(Parallel(n_jobs=-1, batch_size=256)(delayed(wafer.cnn_input)(maps[i]) for i in rows[s]))
@@ -92,7 +116,7 @@ def main():
     y_tr = y[rows["train"]]
     counts = np.bincount(y_tr, minlength=len(CLASSES)).astype(float)
     sample_w = (1.0 / np.sqrt(np.maximum(counts, 1)))[y_tr]
-    g = torch.Generator().manual_seed(args.seed)
+    g = torch.Generator().manual_seed(args.model_seed)
     sampler = WeightedRandomSampler(torch.from_numpy(sample_w), num_samples=len(y_tr), replacement=True, generator=g)
     ds = AugDataset([maps[i] for i in rows["train"]], y_tr, KNOB_SETS[args.knobs], args.p_aug)
     dl = DataLoader(ds, batch_size=128, sampler=sampler, num_workers=args.workers, persistent_workers=True)
@@ -120,12 +144,13 @@ def main():
         if f1 > best:  # model selection on clean validation data, as for the baseline
             best, best_state = f1, {k: v.detach().clone() for k, v in model.state_dict().items()}
     model.load_state_dict(best_state)
-    name = f"cnn_aug_{args.knobs}"
-    torch.save(model.state_dict(), MODELS / f"{name}_seed{args.seed}.pt")
+    weights = MODELS / f"{name}_seed{args.split_seed}.pt"
+    torch.save(model.state_dict(), weights)
     res = report(name, y[rows["test"]], predict_cnn(model, X["test"], device).argmax(1))
     res.update({"knobs": KNOB_SETS[args.knobs], "p_aug": args.p_aug, "epochs": args.epochs, "log": log,
-                "seconds": time.time() - t0})
-    (OUT / f"train_{args.knobs}_seed{args.seed}.json").write_text(json.dumps(res, indent=1))
+                "best_val_macro_f1": best, "seconds": time.time() - t0})
+    (OUT / f"{name}.json").write_text(json.dumps(res, indent=1))
+    rc.save(model=name, weights=str(weights), test_macro_f1=res["macro_f1"], best_val_macro_f1=best)
     print(f"done in {time.time() - t0:.0f}s")
 
 
