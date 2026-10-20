@@ -1,9 +1,14 @@
 """LLM agent for the failure search: at each step the model reads the wafer description and the
 results so far, then chooses its next action.
 
-  v2  one action: propose a batch of perturbations
-  v3  two actions: propose a batch, or call the shrink tool on a failing setting
-      (failure_search.greedy_shrink, the same tool the tpe_shrink control uses)
+  v2      one action: propose a batch of perturbations
+  v3      two actions: propose a batch, or call the shrink tool on a failing setting
+          (failure_search.greedy_shrink, the same tool the tpe_shrink control uses)
+  v3p     v3 after four fixed probe queries (each knob alone at its maximum)
+  hybrid  the agent (v2 prompt) spends the first 10 queries, then TPE refines the rest
+
+Every decision is logged (AgentSearcher.steps) for the step-level JSONL; a reply that cannot be
+used is sent back once with the parse error before random proposals pad it.
 
 The model runs locally (Qwen3-4B-Instruct-2507 via transformers on the GPU). The agent sees
 exactly what the other searchers see: the knob ranges, the classifier's output per query,
@@ -16,10 +21,11 @@ import re
 import time
 
 import numpy as np
+import optuna
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from failure_search import SPACE, clip_params, greedy_shrink
+from failure_search import SPACE, SWITCHED, _tpe_step, _tpe_study, clip_params, greedy_shrink, penalty_objective
 from wafer import BOUNDS, CLASSES, MAX_FAIL_GROWTH, MIN_RETENTION
 
 MODEL_ID = "Qwen/Qwen3-4B-Instruct-2507"
@@ -137,15 +143,15 @@ def _setting(c):
 
 
 def parse(text, k):
-    """Return (action, payload): ("propose", [settings]) or ("shrink", (setting, max_queries)).
-    ("propose", []) means the reply could not be used."""
+    """Return (action, payload, error): ("propose", [settings], "") or ("shrink", (setting, n), "").
+    On failure the payload is empty and `error` says why, so the model can be asked again."""
     m = re.search(r"\{.*\}", text, re.S)
     if not m:
-        return "propose", []
+        return "propose", [], "no JSON object found"
     try:
         obj = json.loads(m.group(0))
-    except json.JSONDecodeError:
-        return "propose", []
+    except json.JSONDecodeError as e:
+        return "propose", [], f"invalid JSON ({e.msg})"
     if obj.get("action") == "shrink":
         base = _setting(obj.get("base"))
         try:
@@ -153,10 +159,12 @@ def parse(text, k):
         except (TypeError, ValueError):
             n = 8
         if base is not None:
-            return "shrink", (base, max(1, min(n, MAX_SHRINK_QUERIES)))
-        return "propose", []
+            return "shrink", (base, max(1, min(n, MAX_SHRINK_QUERIES))), ""
+        return "propose", [], "shrink needs base = [coarsen, p_add, p_drop, occl_center, occl_width]"
     cands = [s for s in (_setting(c) for c in obj.get("candidates", [])) if s is not None]
-    return "propose", cands[:k]
+    if not cands:
+        return "propose", [], "no usable candidates; each must be [coarsen, p_add, p_drop, occl_center, occl_width]"
+    return "propose", cands[:k], ""
 
 
 class LocalLLM:
@@ -176,35 +184,82 @@ class LocalLLM:
         return self.tok.decode(new, skip_special_tokens=True), int(inputs["input_ids"].shape[1]), int(len(new))
 
 
-class AgentSearcher:
-    def __init__(self, llm=None, version="v3", batch=10):
-        self.llm = llm or LocalLLM()
-        self.version = version
-        self.batch = batch
-        self.transcripts = []
+def probe_settings(m):
+    """v3p opening: each knob alone at its maximum; the sector points at the failing dies."""
+    fails = np.argwhere(m == 2)
+    h, w = m.shape
+    ang = float(np.degrees(np.arctan2(fails[:, 0].mean() - (h - 1) / 2, fails[:, 1].mean() - (w - 1) / 2)) % 360) \
+        if len(fails) else 0.0
+    return [clip_params(p) for p in (
+        {"coarsen": BOUNDS["coarsen"]},
+        {"p_add": BOUNDS["p_add"]},
+        {"p_drop": BOUNDS["p_drop"]},
+        {"occl_center": ang, "occl_width": BOUNDS["occl_width"]},
+    )]
 
-    def __call__(self, prob, rng):
-        stats = {"llm_calls": 0, "parse_failures": 0, "padded": 0, "duplicates": 0,
+
+def _best(records):
+    fails = [r["magnitude"] for r in records if r["failure"]]
+    return min(fails) if fails else None
+
+
+class AgentSearcher:
+    """versions: v2 (propose only), v3 (propose or shrink), v3p (v3 after four fixed probe queries)."""
+
+    def __init__(self, llm=None, version="v3", batch=10, retries=1):
+        self.llm = llm or LocalLLM()
+        self.version, self.batch, self.retries = version, batch, retries
+        self.tools = version in ("v3", "v3p")
+        self.transcripts = []
+        self.steps = []  # one row per decision, written as JSONL by failure_search
+
+    def _ask(self, system, user, stats):
+        t0 = time.time()
+        reply, n_in, n_out = self.llm.chat(system, user)
+        stats["llm_seconds"] += time.time() - t0
+        stats["llm_calls"] += 1
+        stats["tokens_in"] += n_in
+        stats["tokens_out"] += n_out
+        return reply, n_in, n_out
+
+    def __call__(self, prob, rng, stop_after=None):
+        """Run until the budget is spent, or until `stop_after` queries have been used."""
+        stats = {"llm_calls": 0, "parse_failures": 0, "retries": 0, "padded": 0, "duplicates": 0,
                  "shrink_calls": 0, "shrink_queries": 0, "shrink_on_non_failure": 0,
                  "tokens_in": 0, "tokens_out": 0, "llm_seconds": 0.0}
-        system = system_prompt(self.version, prob.occl_mode)
+        limit = prob.budget if stop_after is None else min(stop_after, prob.budget)
+        system = system_prompt("v3" if self.tools else "v2", prob.occl_mode)
         wafer_text = describe_wafer(prob.m, prob.y)
+        meta = getattr(prob, "meta", {})
         tried = set()
-        while prob.remaining > 0:
-            k = min(self.batch, prob.remaining)
-            ask = (f"Propose {k} candidates." if self.version == "v2"
-                   else f"Choose an action (propose {k} candidates, or shrink).")
+        if self.version == "v3p":
+            prob.evaluate(probe_settings(prob.m)[: limit - len(prob.records)], source="probe")
+        step = 0
+        while len(prob.records) < limit:
+            k = min(self.batch, limit - len(prob.records))
+            ask = (f"Choose an action (propose {k} candidates, or shrink)." if self.tools
+                   else f"Propose {k} candidates.")
             user = (f"{wafer_text}\n\nResults so far:\n{history_view(prob.records)}\n\n"
-                    f"Remaining budget: {prob.remaining} queries. {ask}")
-            t0 = time.time()
-            reply, n_in, n_out = self.llm.chat(system, user)
-            stats["llm_seconds"] += time.time() - t0
-            stats["llm_calls"] += 1
-            stats["tokens_in"] += n_in
-            stats["tokens_out"] += n_out
-            action, payload = parse(reply, k)
-            self.transcripts.append({"version": self.version, "user": user, "reply": reply, "action": action})
-            if action == "shrink" and self.version == "v3":
+                    f"Remaining budget: {limit - len(prob.records)} queries. {ask}")
+            best_before, used_before = _best(prob.records), len(prob.records)
+            t_step = time.time()
+            reply, n_in, n_out = self._ask(system, user, stats)
+            action, payload, error = parse(reply, k)
+            retried = False
+            for _ in range(self.retries):
+                if not error:
+                    break
+                stats["retries"] += 1
+                retried = True
+                fix = f"{user}\n\nYour previous reply could not be used: {error}. Reply with JSON only, in the required format."
+                reply, a, b = self._ask(system, fix, stats)
+                n_in, n_out = n_in + a, n_out + b
+                action, payload, error = parse(reply, k)
+            self.transcripts.append({**meta, "step": step, "version": self.version, "user": user,
+                                     "reply": reply, "action": action, "error": error})
+            log = {**meta, "version": self.version, "step": step, "action": action, "parse_ok": not error,
+                   "retried": retried, "tokens_in": n_in, "tokens_out": n_out, "remaining_before": limit - used_before}
+            if action == "shrink" and self.tools:
                 base, n = payload
                 # the history shows 3 significant digits, so match within that rounding
                 tol = {x: 0.002 * (SPACE[x][1] - SPACE[x][0]) for x in KNOBS}
@@ -212,21 +267,68 @@ class AgentSearcher:
                                  for r in prob.records)
                 stats["shrink_calls"] += 1
                 stats["shrink_on_non_failure"] += not known_fail
-                _, used = greedy_shrink(prob, base, min(n, prob.remaining))
+                _, used = greedy_shrink(prob, base, min(n, limit - len(prob.records)))
                 stats["shrink_queries"] += used
                 if used == 0:  # nothing new to try: spend one query so the loop cannot stall
-                    prob.evaluate([{key: rng.uniform(lo, hi) for key, (lo, hi) in SPACE.items()}])
+                    prob.evaluate([{key: rng.uniform(lo, hi) for key, (lo, hi) in SPACE.items()}], source="padding")
                     stats["padded"] += 1
-                continue
-            cands = payload if action == "propose" else []
-            if not cands:
-                stats["parse_failures"] += 1
-            while len(cands) < k:
-                cands.append(clip_params({key: rng.uniform(lo, hi) for key, (lo, hi) in SPACE.items()}))
-                stats["padded"] += 1
-            for c in cands:
-                key = tuple(round(c[x], 3) for x in KNOBS)
-                stats["duplicates"] += key in tried
-                tried.add(key)
-            prob.evaluate(cands, source="agent")
+                log.update(tool="shrink", tool_on_failure=known_fail, tool_queries=used)
+            else:
+                cands = payload if action == "propose" else []
+                if not cands:
+                    stats["parse_failures"] += 1
+                n_model = len(cands)
+                while len(cands) < k:
+                    cands.append(clip_params({key: rng.uniform(lo, hi) for key, (lo, hi) in SPACE.items()}))
+                    stats["padded"] += 1
+                dups = 0
+                for c in cands:
+                    key = tuple(round(c[x], 3) for x in KNOBS)
+                    dups += key in tried
+                    tried.add(key)
+                stats["duplicates"] += dups
+                prob.evaluate(cands, source="agent")
+                log.update(tool="", candidates=n_model, padded=k - n_model, duplicates=dups)
+            new = prob.records[used_before:]
+            best_after = _best(prob.records)
+            log.update(queries=len(new), valid=sum(r["valid"] for r in new), failures=sum(r["failure"] for r in new),
+                       best_before=best_before, best_after=best_after,
+                       improved=best_after is not None and (best_before is None or best_after < best_before),
+                       seconds=time.time() - t_step)
+            self.steps.append(log)
+            step += 1
         return stats
+
+
+class HybridSearcher:
+    """Agent proposes the first `n_agent` queries, then TPE refines with the rest of the budget.
+    The agent's evaluated points are handed to TPE with study.add_trial, so nothing is queried twice."""
+
+    def __init__(self, agent, n_agent=10):
+        self.agent, self.n_agent = agent, n_agent
+        self.transcripts, self.steps = agent.transcripts, agent.steps
+
+    def __call__(self, prob, rng):
+        stats = self.agent(prob, rng, stop_after=self.n_agent)
+        study = _tpe_study(rng)
+        for rec in prob.records:
+            study.add_trial(_as_trial(rec))
+        while prob.remaining > 0:
+            _tpe_step(study, prob)
+        stats["tpe_queries"] = prob.budget - self.n_agent
+        return stats
+
+
+def _as_trial(rec):
+    """An evaluated query as a finished Optuna trial in the same (conditional) space as _tpe_step."""
+    params = {"coarsen": int(rec["coarsen"]), "occl_center": float(rec["occl_center"])}
+    dists = {"coarsen": optuna.distributions.IntDistribution(*SPACE["coarsen"]),
+             "occl_center": optuna.distributions.FloatDistribution(*SPACE["occl_center"])}
+    for k in SWITCHED:
+        on = rec[k] > 0
+        params[f"use_{k}"] = on
+        dists[f"use_{k}"] = optuna.distributions.CategoricalDistribution([False, True])
+        if on:
+            params[k] = float(rec[k])
+            dists[k] = optuna.distributions.FloatDistribution(*SPACE[k])
+    return optuna.trial.create_trial(params=params, distributions=dists, value=penalty_objective(rec))

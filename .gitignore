@@ -11,3 +11,4 @@ __pycache__/
 *.md
 !README.md
 *.txt
+!requirements*.txt

@@ -1,0 +1,23 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install PyTorch (CPU)
+        run: pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cpu
+      - name: Install test requirements
+        run: pip install -r requirements-ci.txt
+      - name: Unit tests and regression suite
+        # tests that need the full dataset skip themselves; the regression suite runs on the
+        # fixture maps committed in regression/
+        run: python -m pytest poc -q -p no:cacheprovider

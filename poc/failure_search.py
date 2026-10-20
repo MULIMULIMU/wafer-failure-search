@@ -7,6 +7,8 @@ Every method gets the same budget of classifier queries per wafer:
   tpe_shrink  TPE, then the greedy shrink tool on its best failure (control for agent_v3)
   agent_v2    an LLM proposes batches of perturbations after seeing earlier results
   agent_v3    the same, plus a shrink tool it can call on a failure (agent.py)
+  agent_v3p   agent_v3 after four fixed probe queries
+  agent_hybrid  the agent proposes the first 10 queries, TPE refines the remaining 30
 
 A query counts as a failure when the perturbed map is still valid (wafer.validity: keeps at
 least half of the original pattern dies and adds at most 10 points of failing dies) and the
@@ -410,10 +412,11 @@ def main():
     methods = dict(METHODS)
     agents = [n for n in names if n.startswith("agent")]
     if agents:
-        from agent import AgentSearcher, LocalLLM
+        from agent import AgentSearcher, HybridSearcher, LocalLLM
         llm = LocalLLM()
         for n in agents:
-            methods[n] = AgentSearcher(llm, version=n.split("_")[-1] if "_" in n else "v3")
+            v = n.split("_", 1)[1] if "_" in n else "v3"
+            methods[n] = HybridSearcher(AgentSearcher(llm, "v2")) if v == "hybrid" else AgentSearcher(llm, version=v)
 
     rows, calls = [], []
     for clf in [classifiers[n] for n in args.models.split(",")]:
@@ -425,6 +428,7 @@ def main():
                 for wid, m, y in targets:
                     tw = time.time()
                     prob = Problem(m, y, clf, args.budget, occl_mode=args.occlusion)
+                    prob.meta = {"model": clf.name, "method": name, "seed": r, "wafer_id": wid, "true": y}
                     extra = methods[name](prob, rng) or {}
                     for rec in prob.records:
                         rows.append({"model": clf.name, "method": name, "seed": r, "wafer_id": wid,
@@ -443,6 +447,9 @@ def main():
         with open(OUT / f"agent_transcripts_seed{args.seed}{tag}_{n}.jsonl", "w", encoding="utf-8") as f:
             for t in methods[n].transcripts:
                 f.write(json.dumps(t, ensure_ascii=False) + "\n")
+        with open(OUT / f"agent_steps_seed{args.seed}{tag}_{n}.jsonl", "w", encoding="utf-8") as f:
+            for t in methods[n].steps:
+                f.write(json.dumps(t, ensure_ascii=False, default=float) + "\n")
     per_wafer, summary = summarize(rec_df, args.budget, calls_df)
     per_wafer.to_csv(OUT / f"per_wafer_seed{args.seed}{tag}.csv", index=False)
     summary.to_csv(OUT / f"summary_seed{args.seed}{tag}.csv", index=False)

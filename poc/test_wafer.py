@@ -12,6 +12,8 @@ import wafer
 
 @pytest.fixture(scope="module")
 def sample_maps():
+    if not (wafer.PROCESSED / "wm811k_labeled.npz").exists():
+        pytest.skip("processed WM-811K data not available (run poc/prepare_data.py)")
     maps, meta = wafer.load_processed()
     rng = np.random.default_rng(0)
     picks = []
@@ -159,11 +161,53 @@ def test_every_method_spends_the_whole_budget(name):
 
 def test_agent_reply_parsing():
     agent = pytest.importorskip("agent")
-    act, cands = agent.parse('{"reasoning": "x", "action": "propose", "candidates": [[2, 0.01, 0.1, 90, 0.05]]}', 10)
-    assert act == "propose" and cands[0]["coarsen"] == 2 and cands[0]["occl_center"] == 90
-    act, (base, n) = agent.parse('noise {"action": "shrink", "base": [3, 0.9, 0.3, 0, 0.2], "max_queries": 50}', 10)
+    act, cands, err = agent.parse('{"reasoning": "x", "action": "propose", "candidates": [[2, 0.01, 0.1, 90, 0.05]]}', 10)
+    assert act == "propose" and not err and cands[0]["coarsen"] == 2 and cands[0]["occl_center"] == 90
+    act, (base, n), err = agent.parse('noise {"action": "shrink", "base": [3, 0.9, 0.3, 0, 0.2], "max_queries": 50}', 10)
     assert act == "shrink" and n == agent.MAX_SHRINK_QUERIES and base["p_add"] == wafer.BOUNDS["p_add"]
-    assert agent.parse("not json", 10) == ("propose", [])
+    assert agent.parse("not json", 10)[2] == "no JSON object found"
+    assert "no usable candidates" in agent.parse('{"candidates": [[1, 2]]}', 10)[2]
+
+
+class ScriptedLLM:
+    """Stands in for the language model: replies from a fixed list, then repeats the last one."""
+
+    def __init__(self, replies):
+        self.replies, self.calls = list(replies), 0
+
+    def chat(self, system, user, **kw):
+        self.calls += 1
+        return (self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]), 10, 5
+
+
+def test_agent_retries_once_then_pads():
+    agent = pytest.importorskip("agent")
+    good = '{"reasoning": "x", "candidates": [[1, 0.01, 0.2, 0, 0], [2, 0, 0, 0, 0]]}'
+    llm = ScriptedLLM(["oops", good])
+    a = agent.AgentSearcher(llm, version="v2", batch=2)
+    prob = FakeProblem(budget=2)
+    prob.m, prob.y, prob.occl_mode = _disc_map(fail_share=0.1), 0, "remove"
+    stats = a(prob, np.random.default_rng(0))
+    assert stats["retries"] == 1 and stats["parse_failures"] == 0 and len(prob.records) == 2
+    assert a.steps[0]["retried"] and a.steps[0]["parse_ok"]
+
+
+def test_hybrid_hands_agent_points_to_tpe_without_requerying():
+    agent = pytest.importorskip("agent")
+    reply = '{"reasoning": "x", "candidates": ' + str([[1, 0.01 * i % 0.05, 0.03 * i, 10 * i, 0] for i in range(10)]) + "}"
+    h = agent.HybridSearcher(agent.AgentSearcher(ScriptedLLM([reply]), version="v2"), n_agent=10)
+    prob = FakeProblem(budget=40)
+    prob.m, prob.y, prob.occl_mode = _disc_map(fail_share=0.1), 0, "remove"
+    stats = h(prob, np.random.default_rng(0))
+    assert len(prob.records) == 40 and stats["tpe_queries"] == 30
+    assert [r["source"] for r in prob.records[:10]] == ["agent"] * 10
+
+
+def test_probe_settings_are_single_knobs_at_max():
+    agent = pytest.importorskip("agent")
+    probes = agent.probe_settings(_disc_map(fail_share=0.1))
+    assert len(probes) == 4
+    assert [wafer.magnitude(p) for p in probes] == pytest.approx([1.0, 1.0, 1.0, 1.0])
 
 
 def _disc_map(h=40, w=40, fail_share=0.0, seed=0):
@@ -266,6 +310,24 @@ def test_run_config_records_code_version(tmp_path):
     rc = RunConfig(tmp_path / "rc.json", argparse.Namespace(a=1))
     cfg = json.loads(rc.save(extra="x") and (tmp_path / "rc.json").read_text())
     assert cfg["args"] == {"a": 1} and "commit" in cfg["git"] and "torch" in cfg["libraries"]
+
+
+def test_regression_evaluate_counts_outcomes():
+    import pandas as pd
+    import regression
+    none = wafer.CLASS_TO_ID["none"]
+    m = _disc_map(fail_share=0.05)
+    fx = pd.DataFrame({"fixture_id": [0, 1, 2], "wafer_id": [10, 11, 12], "true": [0, 0, none],
+                       "true_label": ["Center", "Center", "none"], "baseline_pred": [none, 3, 0],
+                       "baseline_failure_type": ["escape", "misclass", "overkill"], "magnitude": [0.5] * 3,
+                       "occl_mode": ["remove"] * 3, "coarsen": [1] * 3, "p_add": [0.01] * 3, "p_drop": [0.0] * 3,
+                       "occl_center": [0.0] * 3, "occl_width": [0.0] * 3, "noise_seed": [0] * 3})
+    clean = pd.DataFrame({"wafer_id": [1, 2], "true": [none, none]})
+    out, totals = regression.evaluate(FixedClassifier(none), fx, [m] * 3, clean, [m] * 2)
+    assert out["failure_type"].tolist() == ["escape", "escape", ""]
+    assert (totals["escapes"], totals["passed"], totals["clean_accuracy"]) == (2, 1, 1.0)
+    accepted = out.assign(passed=[True, False, True])
+    assert regression.regressions(out, accepted)["fixture_id"].tolist() == [0]
 
 
 def test_noise_rates(sample_maps):

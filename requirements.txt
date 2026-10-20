@@ -1,0 +1,15 @@
+# Full environment used for the experiments (Python 3.11, NVIDIA GPU with CUDA 12.8).
+# Install PyTorch first from https://download.pytorch.org/whl/cu128 (or /cpu without a GPU).
+numpy==2.4.6
+scipy==1.17.1
+pandas==3.0.6
+scikit-learn==1.9.1
+scikit-image==0.26.0
+matplotlib==3.11.2
+joblib==1.6.0
+optuna==5.0.0
+torch==2.11.0
+torchvision==0.26.0
+transformers==5.20.0
+accelerate==1.15.0
+pytest==9.1.1
