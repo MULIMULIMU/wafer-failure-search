@@ -330,6 +330,21 @@ def test_regression_evaluate_counts_outcomes():
     assert regression.regressions(out, accepted)["fixture_id"].tolist() == [0]
 
 
+def test_escape_penalty_only_counts_defect_wafers():
+    import torch
+    import train_robust
+    none = wafer.CLASS_TO_ID["none"]
+    logits = torch.zeros(3, 9)
+    logits[0, none] = 5.0   # defect wafer, model leans to 'none' -> penalised
+    logits[1, 0] = 5.0      # defect wafer, model is right -> small penalty
+    logits[2, none] = 5.0   # defect-free wafer -> ignored
+    y = torch.tensor([0, 0, none])
+    p = torch.softmax(logits, 1)[:2, none].mean()
+    assert float(train_robust.escape_penalty(logits, y)) == pytest.approx(float(p))
+    assert float(train_robust.escape_penalty(logits[2:], y[2:])) == 0.0
+    assert train_robust.model_name("all", 2, 1.0) == "cnn_aug_all_ew1_m2"
+
+
 def test_noise_rates(sample_maps):
     m = max(sample_maps, key=lambda x: (x == 1).sum())
     out = wafer.add_noise(m, p_add=0.05, rng=np.random.default_rng(0))
