@@ -8,6 +8,8 @@ by the original, so the network is never taught a label the map no longer deserv
   --knobs all          noise, missed failures, coarsening, both occlusion modes
   --knobs no_<type>    all but one type (noise, drop, coarsen, occl): leave-one-out, so that
                        type is a held-out perturbation
+  --knobs only_<type>  a single type: with the leave-one-out models this gives the full
+                       train-type x test-type cross-evaluation matrix
   --knobs none         no perturbation augmentation: the baseline recipe with another model seed
 
 The data split is fixed by --split-seed; --model-seed only changes initialisation, sampling
@@ -45,6 +47,12 @@ KNOB_SETS = {
     "no_drop": ("p_add", "coarsen", "occl"),
     "no_coarsen": ("p_add", "p_drop", "occl"),
     "no_occl": ("p_add", "p_drop", "coarsen"),
+    # single-type models: with the leave-one-out ones they give the full train-type x test-type
+    # cross-evaluation matrix (generalization gap, A1 in the v4.1 plan)
+    "only_noise": ("p_add",),
+    "only_drop": ("p_drop",),
+    "only_coarsen": ("coarsen",),
+    "only_occl": ("occl",),
     "none": (),
 }
 
