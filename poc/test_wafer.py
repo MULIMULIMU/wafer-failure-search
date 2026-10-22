@@ -373,6 +373,28 @@ def test_agent_log_failure_modes(tmp_path):
     assert t["invalid_share"] == pytest.approx(0.2)
 
 
+def test_review_sets_fill_exactly_the_share():
+    import operating_points as op
+    u = np.linspace(0, 1, 100)          # map 99 is the most uncertain
+    disagree = np.zeros(100, bool)
+    disagree[[0, 1, 2]] = True          # three confident maps the SVM disagrees with
+    combined, gate, rand, ok = op.review_sets(u, disagree, 0.10, rng=np.random.default_rng(0))
+    assert ok and combined.sum() == gate.sum() == rand.sum() == 10
+    assert combined[[0, 1, 2]].all() and combined[93:].all() and not combined[92]
+    assert gate[90:].all() and not gate[:90].any()
+    many = np.zeros(100, bool)
+    many[:15] = True                    # disagreement alone above the share -> infeasible
+    assert not op.review_sets(u, many, 0.10)[3]
+
+
+def test_mutual_information_is_zero_when_members_agree():
+    import operating_points as op
+    p = np.tile(np.array([[0.7, 0.3], [0.2, 0.8]]), (3, 1, 1))
+    assert np.allclose(op._mutual_information(p), 0)
+    q = np.array([[[1.0, 0.0]], [[0.0, 1.0]]])  # two members, opposite and certain
+    assert op._mutual_information(q)[0] == pytest.approx(np.log(2))
+
+
 def test_noise_rates(sample_maps):
     m = max(sample_maps, key=lambda x: (x == 1).sum())
     out = wafer.add_noise(m, p_add=0.05, rng=np.random.default_rng(0))

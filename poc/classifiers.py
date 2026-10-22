@@ -63,12 +63,30 @@ class CNNClassifier(Classifier):
         self.model.load_state_dict(torch.load(MODELS / f"{variant}_seed{seed}.pt", map_location=self.device))
         self.model.eval()
 
+    @staticmethod
+    def inputs(maps):
+        return np.stack([wafer.cnn_input(m) for m in maps])
+
     @torch.no_grad()
-    def proba(self, maps, batch=512):
-        X = np.stack([wafer.cnn_input(m) for m in maps])
-        out = [torch.softmax(self.model(torch.from_numpy(X[i:i + batch]).to(self.device)), 1).cpu().numpy()
+    def logits(self, maps=None, batch=512, mc_dropout=False, X=None):
+        """Raw scores. mc_dropout=True keeps the dropout layer active (BatchNorm stays in eval mode).
+        X: precomputed inputs (CNNClassifier.inputs), to share preprocessing across models."""
+        X = self.inputs(maps) if X is None else X
+        for mod in self.model.modules():
+            if isinstance(mod, torch.nn.Dropout):
+                mod.train(mc_dropout)
+        out = [self.model(torch.from_numpy(X[i:i + batch]).to(self.device)).cpu().numpy()
                for i in range(0, len(X), batch)]
+        for mod in self.model.modules():
+            if isinstance(mod, torch.nn.Dropout):
+                mod.eval()
         return np.concatenate(out)
+
+    def proba(self, maps, batch=512):
+        z = self.logits(maps, batch)
+        z = z - z.max(1, keepdims=True)
+        e = np.exp(z)
+        return e / e.sum(1, keepdims=True)
 
 
 class DenoisedClassifier(Classifier):
@@ -80,6 +98,9 @@ class DenoisedClassifier(Classifier):
 
     def proba(self, maps):
         return self.base.proba([wafer.remove_small_clusters(m, self.min_size) for m in maps])
+
+    def logits(self, maps, **kw):
+        return self.base.logits([wafer.remove_small_clusters(m, self.min_size) for m in maps], **kw)
 
 
 class GatedClassifier(Classifier):
