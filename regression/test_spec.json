@@ -1,0 +1,23 @@
+{
+  "_status": "FROZEN 2026-10-21. Not to be changed after this commit; R3 and later results are judged against it.",
+  "_levels": "shall = must pass; should = target, reported but not required",
+  "_conditions": "the three stress conditions: coarsen 2x, failing dies read as passing 20%, sector cut out 20%",
+  "S1": {"level": "shall", "what": "clean test macro-F1 at most max_drop below the baseline CNN (default argmax decision)", "max_drop": 0.01},
+  "S2": {"level": "shall", "what": "macro-F1 under coarsening (default argmax decision)", "knob": "coarsen", "level_value": 2, "min": 0.80},
+  "S3a": {"level": "shall",
+          "what": "escape (miss) rate without human review at the ROC operating point with a 5% false-alarm rate: for each condition, the threshold on P(defect) = 1 - P(none) is tuned on that condition's defect vs defect-free ROC so that 5% of defect-free wafers are flagged; the escape rate is read at that threshold",
+          "decision": "ROC-tuned threshold", "false_alarm": 0.05, "max_escape": 0.10,
+          "conditions": [["coarsen", 2], ["p_drop", 0.2], ["occl_remove", 0.2]]},
+  "S3b": {"level": "shall",
+          "what": "combined review trigger: a map goes to review if the CNN and the SVM disagree or the CNN top probability is below a threshold; in each condition the CNN threshold is set so the total share sent to review is exactly 10% (if SVM disagreement alone already exceeds 10%, the condition is reported as FAIL as it is); pass when the review share is at most 10% and the escape rate among automatically classified defect wafers is at most 5%",
+          "decision": "default argmax for the automatic part", "max_review_share": 0.10, "max_escape": 0.05,
+          "conditions": [["coarsen", 2], ["p_drop", 0.2], ["occl_remove", 0.2]]},
+  "S4": {"level": "shall", "what": "per-class F1 under local test escapes (default argmax decision)", "class": "Near-full", "knob": "occl_pass", "level_value": 0.2, "min": 0.80},
+  "S5": {"level": "shall", "what": "overkill rate (none -> defect) with the default argmax decision", "decision": "default argmax", "max": 0.05,
+         "conditions": [["p_add", 0.05], ["occl_remove", 0.2]]},
+  "S6": {"level": "shall", "what": "regression suite: no fixture that the accepted model passes may fail; clean-set accuracy. The first accepted model is checked on the clean set only, since there is no earlier accepted model to compare against",
+         "clean_accuracy": {"min": 0.90}},
+  "S7": {"level": "should", "what": "generalization gap per perturbation type at most half of the in-type gain", "max_gap_fraction": 0.5},
+  "S8": {"level": "shall", "what": "share of defect targets on which TPE+shrink finds a valid failure within 40 queries, at least 10 points below the baseline CNN",
+         "min_drop_points": 10}
+}
