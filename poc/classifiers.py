@@ -8,6 +8,7 @@ Names accepted by get_classifier():
   svm, cnn                       the baselines (train_baselines.py)
   cnn_m<k>                       baseline recipe with model seed k (train_robust.py --knobs none)
   cnn_aug_<knobs>[_m<k>]         CNNs retrained with perturbation augmentation (train_robust.py)
+  cnn_augmix_<knobs>[_m<k>]      CNNs trained with AugMix-style mixing and a consistency loss (train_augmix.py)
   <name>_cc<k>                   any of the above behind connected-component denoising with
                                  minimum cluster size k (wafer.remove_small_clusters)
   <name>_gate<c>                 any of the above, abstaining when its top probability is below

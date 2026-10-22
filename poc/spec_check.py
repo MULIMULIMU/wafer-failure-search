@@ -1,6 +1,7 @@
 """Judge every model against the frozen test specification (regression/test_spec.json).
 
   python spec_check.py --models cnn,cnn_m1,...,cnn_aug_all,... [--rows r1,r1_ew] [--search r3_remove]
+  (--rows and --search take several tags, e.g. --rows r1,r1_ew,r1_augmix --search r3_remove,r3_augmix)
 
 Sources:
   S1        clean test macro-F1 (results/baselines, results/training) vs the baseline family mean
@@ -8,7 +9,7 @@ Sources:
   S3a       results/analysis/roc.csv (ROC-tuned threshold at 5% false alarm)
   S3b       results/analysis/trigger.csv (combined trigger, review share fixed at 10%)
   S6        results/regression/<model>.json (clean-set accuracy; regressions once a model is accepted)
-  S7        results/analysis/gap_cnn_aug.csv (method level: plain augmentation)
+  S7        results/analysis/gap_<prefix>.csv (method level: plain augmentation, AugMix when present)
   S8        search summary: TPE+shrink found rate on defect targets vs the baseline family
 Output: results/spec/spec_table.csv (one row per model and check) and spec_summary.csv.
 """
@@ -28,6 +29,7 @@ from wafer import ROOT
 OUT = ROOT / "results" / "spec"
 SPEC = ROOT / "regression" / "test_spec.json"
 BASELINE_FAMILY = ["cnn", "cnn_m1", "cnn_m2"]
+GAP_METHODS = {"plain augmentation": "cnn_aug", "AugMix": "cnn_augmix"}  # S7 is judged per training method
 
 
 def family(name):
@@ -70,8 +72,8 @@ def main():
     rows = rows.drop_duplicates(["model", "knob", "level"]).set_index(["model", "knob", "level"])
     roc = pd.read_csv(ROOT / "results" / "analysis" / "roc.csv").set_index(["model", "knob", "level"])
     trig = pd.read_csv(ROOT / "results" / "analysis" / "trigger.csv").set_index(["model", "knob", "level"])
-    gap = pd.read_csv(ROOT / "results" / "analysis" / "gap_cnn_aug.csv")
-    search = pd.read_csv(ROOT / "results" / "search" / f"summary_seed0_{args.search}.csv")
+    search = pd.concat([pd.read_csv(ROOT / "results" / "search" / f"summary_seed0_{t}.csv") for t in args.search.split(",")])
+    search = search.drop_duplicates(["model", "method", "seed"])
     found = search[search["method"] == "tpe_shrink"].groupby("model")["found_rate_defect"].mean()
 
     base_f1 = np.mean([clean_f1(m) for m in BASELINE_FAMILY])
@@ -118,10 +120,15 @@ def main():
         drop = (base_found - found[m]) * 100 if m in found.index else None
         add(m, "S8", "TPE+shrink found rate on defect targets: points below the baseline family", drop, ">=",
             spec["S8"]["min_drop_points"])
-    for _, g in gap.iterrows():
-        out.append({"model": "method: plain augmentation", "family": "cnn_aug", "id": "S7", "level": "should",
-                    "check": f"relative generalization gap, {g['type']}", "value": round(float(g["relative_gap"]), 4),
-                    "limit": "<= 0.5", "result": "PASS" if g["relative_gap"] <= 0.5 else "FAIL"})
+    limit = spec["S7"]["max_gap_fraction"]
+    for method, prefix in GAP_METHODS.items():
+        path = ROOT / "results" / "analysis" / f"gap_{prefix}.csv"
+        if not path.exists():
+            continue
+        for _, g in pd.read_csv(path).iterrows():
+            out.append({"model": f"method: {method}", "family": prefix, "id": "S7", "level": "should",
+                        "check": f"relative generalization gap, {g['type']}", "value": round(float(g["relative_gap"]), 4),
+                        "limit": f"<= {limit}", "result": "PASS" if g["relative_gap"] <= limit else "FAIL"})
 
     t = pd.DataFrame(out)
     OUT.mkdir(parents=True, exist_ok=True)

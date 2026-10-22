@@ -395,6 +395,20 @@ def test_mutual_information_is_zero_when_members_agree():
     assert op._mutual_information(q)[0] == pytest.approx(np.log(2))
 
 
+def test_tagged_cache_adds_models_on_the_same_wafers(tmp_path, monkeypatch):
+    import operating_points as op
+    monkeypatch.setattr(op, "OUT", tmp_path)
+    y = np.array([0, 8, 8])
+    np.savez(tmp_path / "cache_test.npz", y=y, **{"cnn|p_add|0|logits": np.zeros((3, 9))})
+    np.savez(tmp_path / "cache_test_augmix.npz", y=y, **{"cnn_augmix_all|p_add|0|logits": np.ones((3, 9))})
+    np.savez(tmp_path / "cache_val.npz", y=y[:2], **{"cnn|p_add|0|logits": np.zeros((2, 9))})
+    assert op.models_in(op.load("test")) == ["cnn", "cnn_augmix_all"]
+    assert op.models_in(op.load("val")) == ["cnn"]
+    np.savez(tmp_path / "cache_test_other.npz", y=y[::-1], **{"x|p_add|0|logits": np.ones((3, 9))})
+    with pytest.raises(ValueError):
+        op.load("test")
+
+
 def test_augmix_views_and_consistency_loss():
     import torch
     import train_augmix as am

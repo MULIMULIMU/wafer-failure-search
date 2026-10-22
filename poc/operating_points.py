@@ -4,13 +4,17 @@
       logits (CNN) / probabilities (SVM) on the test-lot evaluation set for every perturbation
       setting, and on the validation set for the clean and the three stress conditions; MC-dropout
       samples for the CNNs. -> results/analysis/cache_{test,val}.npz
+  python operating_points.py cache --models cnn_augmix_all,... --tag augmix
+      add models later without recomputing the others -> cache_{test,val}_augmix.npz, on the same
+      wafers and perturbations; every analysis below reads the main cache and all tagged ones
   python operating_points.py roc
       defect vs defect-free ROC per model and condition: AUC and the escape rate at the operating
       point with a 5% false-alarm rate (spec S3a). -> results/analysis/roc.csv
   python operating_points.py uncertainty
       how well each uncertainty signal ranks wrong answers above right ones (error-detection AUROC),
       on validation and test, under each condition; the signal for the review trigger is chosen on
-      validation only. -> results/analysis/uncertainty.csv, uncertainty_choice.json
+      validation only, once: reruns with more models keep it (--rechoose to choose again).
+      -> results/analysis/uncertainty.csv, uncertainty_choice.json
   python operating_points.py trigger
       combined review trigger (CNN and SVM disagree, or CNN uncertainty high) with the review share
       fixed at 10% per condition (spec S3b), against the classifier-only gate and random deferral at
@@ -20,6 +24,7 @@ import argparse
 import json
 import re
 import sys
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # scripts run with python -I
@@ -57,7 +62,12 @@ def family(name):
 
 def cache(args):
     OUT.mkdir(parents=True, exist_ok=True)
-    rc = RunConfig(OUT / "run_config_cache.json", args)
+    suffix = f"_{args.tag}" if args.tag else ""
+    if args.tag:
+        main = json.loads((OUT / "run_config_cache.json").read_text(encoding="utf-8"))["args"]
+        if (main["per_class"], main["seed"]) != (args.per_class, args.seed):
+            sys.exit(f"a tagged cache must use the main cache's wafers: --per-class {main['per_class']} --seed {main['seed']}")
+    rc = RunConfig(OUT / f"run_config_cache{suffix}.json", args)
     clfs = get_classifiers(args.models.split(","), args.seed)
     sets = {"test": eval_set(args.per_class, args.seed)[:2], "val": val_set(args.seed)}
     for split, (maps, y) in sets.items():
@@ -81,8 +91,8 @@ def cache(args):
                     store[key(clf.name, knob, level, "mc_mean")] = mc.mean(0).astype(np.float32)
                     store[key(clf.name, knob, level, "mc_mi")] = _mutual_information(mc).astype(np.float32)
             print(f"{split}: {knob} {level} done", flush=True)
-        np.savez_compressed(OUT / f"cache_{split}.npz", **store)
-    rc.save(models=[c.name for c in clfs], outputs=["cache_test.npz", "cache_val.npz"])
+        np.savez_compressed(OUT / f"cache_{split}{suffix}.npz", **store)
+    rc.save(models=[c.name for c in clfs], outputs=[f"cache_test{suffix}.npz", f"cache_val{suffix}.npz"])
 
 
 def _entropy(p):
@@ -95,8 +105,14 @@ def _mutual_information(samples):
 
 
 def load(split):
-    z = np.load(OUT / f"cache_{split}.npz")
-    return {k: z[k] for k in z.files}
+    """The main cache plus the tagged ones (cache --tag), which must be on the same wafers."""
+    store = {}
+    for path in sorted(OUT.glob(f"cache_{split}*.npz")):  # cache_test.npz sorts before cache_test_<tag>.npz
+        z = np.load(path)
+        if "y" in store and not np.array_equal(store["y"], z["y"]):
+            raise ValueError(f"{path.name} was built on different wafers than the main cache")
+        store.update({k: z[k] for k in z.files})
+    return store
 
 
 def models_in(store):
@@ -198,11 +214,15 @@ def uncertainty(args):
     stress = df[df.apply(lambda r: (r["knob"], r["level"]) in STRESS, axis=1)]
     table = stress.groupby(["split", "signal"])["error_auroc"].mean().unstack(0).round(3)
     print(table.to_string())
-    # the review trigger uses one single-model signal, chosen on validation data only
+    # the review trigger uses one single-model signal, chosen on validation data only, and only once:
+    # models added to the cache later do not change it
     single = stress[(stress["split"] == "val") & stress["signal"].isin(SINGLE_SIGNALS)]
-    choice = single.groupby("signal")["error_auroc"].mean().idxmax()
-    (OUT / "uncertainty_choice.json").write_text(json.dumps({"signal": choice, "temperatures": temps}, indent=1))
-    print(f"chosen on validation (mean error AUROC over the stress conditions): {choice}")
+    best = single.groupby("signal")["error_auroc"].mean().idxmax()
+    path = OUT / "uncertainty_choice.json"
+    choice = best if args.rechoose or not path.exists() else json.loads(path.read_text())["signal"]
+    path.write_text(json.dumps({"signal": choice, "temperatures": temps}, indent=1))
+    print(f"review-trigger signal: {choice} "
+          f"(best on validation over the current models, mean error AUROC over the stress conditions: {best})")
 
 
 # ---------------------------------------------------------------- A4 trigger
@@ -237,9 +257,10 @@ def trigger(args):
     store = load("test")
     y = store["y"]
     rows, per_wafer = [], []
-    rng = np.random.default_rng(args.seed)
     for m in [m for m in models_in(store) if m != "svm"]:
         for knob, level in STRESS + [("p_add", 0)]:
+            # random deferral draws depend on the model and condition only, so adding models leaves other rows unchanged
+            rng = np.random.default_rng([args.seed, zlib.crc32(key(m, knob, level).encode())])
             sig, pred = signals(store, m, knob, level, choice["temperatures"].get(m, 1.0))
             u = sig[choice["signal"]] if choice["signal"] in sig else sig["msp"]
             svm_pred = proba_of(store, "svm", knob, level).argmax(1)
@@ -272,9 +293,11 @@ def main():
     c.add_argument("--models", required=True)
     c.add_argument("--per-class", type=int, default=150)
     c.add_argument("--seed", type=int, default=0)
+    c.add_argument("--tag", default="", help="write a separate cache that adds these models to the main one")
     r = sub.add_parser("roc")
     r.add_argument("--fa", type=float, default=0.05)
-    sub.add_parser("uncertainty")
+    u = sub.add_parser("uncertainty")
+    u.add_argument("--rechoose", action="store_true", help="choose the review-trigger signal again")
     t = sub.add_parser("trigger")
     t.add_argument("--share", type=float, default=0.10)
     t.add_argument("--max-escape", type=float, default=0.05)
