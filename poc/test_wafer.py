@@ -395,6 +395,22 @@ def test_mutual_information_is_zero_when_members_agree():
     assert op._mutual_information(q)[0] == pytest.approx(np.log(2))
 
 
+def test_augmix_views_and_consistency_loss():
+    import torch
+    import train_augmix as am
+    m = _disc_map(fail_share=0.0)
+    m[15:25, 15:25] = 2
+    rng = np.random.default_rng(0)
+    x = am.augmix_input(m, rng, ("p_add", "coarsen"))
+    assert x.shape == (2, 64, 64) and 0 <= x.min() and x.max() <= 1
+    # a chain never uses a perturbation type that was left out
+    for _ in range(20):
+        assert set(am.random_op(rng, "p_drop")) == {"p_drop"}
+    z = torch.randn(4, 9)
+    assert float(am.jsd([z, z, z])) == pytest.approx(0, abs=1e-6)
+    assert float(am.jsd([z, -z, z])) > 0
+
+
 def test_noise_rates(sample_maps):
     m = max(sample_maps, key=lambda x: (x == 1).sum())
     out = wafer.add_noise(m, p_add=0.05, rng=np.random.default_rng(0))
