@@ -262,6 +262,17 @@ MAX_FAIL_CHANGE = MAX_FAIL_GROWTH
 # 20% is the 95th percentile of the failing share among 'none' wafers (median 9.8%); the
 # Random class starts around 29% (5th percentile).
 NONE_MAX_FAIL_SHARE = 0.20
+# v4 (R2.5 blind check, 2026-10-21): all four 'none' failures judged "no longer defect-free"
+# came from coarsening, which merges scattered failing dies into blocks that read as a local
+# cluster. 15 dies is the 95th percentile of the largest failing cluster on defect-free
+# training wafers; it rejects 3 of those 4 and none of the 4 judged still defect-free.
+NONE_MAX_CLUSTER = 15
+
+
+def largest_cluster(m):
+    """Size (in dies) of the largest 8-connected group of failing dies."""
+    labels, n = ndimage.label(m == 2, structure=np.ones((3, 3), int))
+    return int(np.bincount(labels.ravel())[1:].max()) if n else 0
 
 
 def validity(m, pert, angle=0.0, label=None):
@@ -278,6 +289,8 @@ def validity(m, pert, angle=0.0, label=None):
         reasons.append("fail_change")
     if is_none and share > NONE_MAX_FAIL_SHARE:
         reasons.append("none_cap")
+    if is_none and largest_cluster(pert) > NONE_MAX_CLUSTER:
+        reasons.append("none_cluster")
     return {"retention": ret, "growth": growth, "fail_share": share,
             "valid": not reasons, "invalid_by": "+".join(reasons)}
 

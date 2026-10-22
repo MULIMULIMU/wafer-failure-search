@@ -230,6 +230,18 @@ def test_none_target_rules():
     assert "retention" not in wafer.validity(m, thin, label="none")["invalid_by"]
 
 
+def test_none_target_cluster_rule():
+    m = _disc_map(fail_share=0.0)
+    for y, x in [(10, 10), (12, 25), (25, 12), (28, 28), (20, 33), (33, 20)]:  # scattered single failures
+        m[y, x] = 2
+    assert wafer.largest_cluster(m) == 1 and wafer.validity(m, m, label="none")["valid"]
+    blob = m.copy()
+    blob[14:19, 14:19] = 2  # a 25-die cluster: reads as a local defect
+    v = wafer.validity(m, blob, label="none")
+    assert wafer.largest_cluster(blob) == 25 and "none_cluster" in v["invalid_by"]
+    assert "none_cluster" not in wafer.validity(m, blob, label=0)["invalid_by"]  # defect targets unaffected
+
+
 def test_failure_types():
     import failure_search as fs
     none = wafer.CLASS_TO_ID["none"]
