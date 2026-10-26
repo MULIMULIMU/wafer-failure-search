@@ -409,6 +409,52 @@ def test_tagged_cache_adds_models_on_the_same_wafers(tmp_path, monkeypatch):
         op.load("test")
 
 
+def test_unlabeled_pretraining_skips_lots_outside_training():
+    import pandas as pd
+    import prepare_unlabeled as pu
+    split = pd.DataFrame({"lot": ["a", "a", "b", "c", "d"], "split": ["train", "val", "train", "test", "excluded"]})
+    assert pu.held_out_lots(split) == {"a", "c", "d"}  # one val wafer is enough to drop lot a
+    ok = pu.size_ok(np.array([101, 100, 500]), np.array([10, 30, 9]), np.array([10, 30, 30]))
+    assert ok.tolist() == [True, False, False]
+
+
+def test_b3_masking_weights_only_the_removed_dies():
+    import pretrain_b3 as pb
+    m = _disc_map(fail_share=0.1)
+    x, target, weight = pb.masked_example(m, center_deg=90, width=0.2)
+    assert x.shape == target.shape == (2, 64, 64) and weight.shape == (1, 64, 64)
+    assert weight.sum() > 0
+    covered = weight[0] > 0.5
+    assert (x[0][covered] < target[0][covered]).all()  # the wafer area is gone where the loss counts
+    assert np.allclose(x[:, weight[0] == 0], target[:, weight[0] == 0], atol=0.05)
+    assert pb.masked_example(m, 90, 0.0)[2].sum() == 0  # nothing removed, nothing to learn
+
+
+def test_b3_model_shapes_loss_and_encoder_transfer():
+    import torch
+    import pretrain_b3 as pb
+    from train_baselines import SmallCNN
+    model = pb.MaskedRecon()
+    with torch.no_grad():
+        out = model(torch.zeros(2, 2, 64, 64))
+    assert out.shape == (2, 2, 64, 64) and 0 <= float(out.min()) and float(out.max()) <= 1
+    target, weight = torch.rand(2, 2, 64, 64), torch.zeros(2, 1, 64, 64)
+    weight[:, :, :8] = 1
+    pred = target.clone()
+    pred[:, :, 8:] += 1  # wrong only where the weight is zero
+    assert float(pb.masked_mse(pred, target, weight)) == pytest.approx(0)
+    SmallCNN().features.load_state_dict(model.encoder.state_dict())  # strict: same layers
+
+
+def test_raw_unpickler_refuses_unlisted_globals():
+    import io
+    import pickle
+    import prepare_data
+    data = pickle.dumps(io.StringIO("x"), protocol=2)  # any global outside the scanned list
+    with pytest.raises(pickle.UnpicklingError):
+        prepare_data.RawUnpickler(io.BytesIO(data)).load()
+
+
 def test_augmix_views_and_consistency_loss():
     import torch
     import train_augmix as am

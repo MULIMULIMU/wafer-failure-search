@@ -8,16 +8,48 @@ Output (data/processed/):
   wm811k_labeled.csv  one row per labeled wafer: id, lot, wafer index, die size,
                       label, original train/test tag, height, width, fail count, yield
 """
+import pickle
 import sys
 import time
+import zipfile
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from pandas.compat import pickle_compat
 
 ROOT = Path(__file__).resolve().parents[1]
 RAW_ZIP = ROOT / "data" / "raw" / "wm811k.zip"
 OUT_DIR = ROOT / "data" / "processed"
+
+# LSWMD.pkl was written by Python 2 and pandas 0.x, and pandas 3 no longer maps the old class
+# locations. Only the globals scan_pickle.py lists for this file are allowed, each mapped to
+# where it lives now; anything else stops the load.
+RAW_GLOBALS = {
+    ("__builtin__", "slice"): ("builtins", "slice"),
+    ("numpy.core.multiarray", "_reconstruct"): ("numpy._core.multiarray", "_reconstruct"),
+    ("numpy.core.multiarray", "scalar"): ("numpy._core.multiarray", "scalar"),
+    ("numpy", "dtype"): ("numpy", "dtype"),
+    ("numpy", "ndarray"): ("numpy", "ndarray"),
+    ("pandas.core.frame", "DataFrame"): ("pandas.core.frame", "DataFrame"),
+    ("pandas.core.internals", "BlockManager"): ("pandas.core.internals.managers", "BlockManager"),
+    ("pandas.indexes.base", "Index"): ("pandas.core.indexes.base", "Index"),
+    ("pandas.indexes.base", "_new_Index"): ("pandas.core.indexes.base", "_new_Index"),
+    ("pandas.indexes.range", "RangeIndex"): ("pandas.core.indexes.range", "RangeIndex"),
+}
+
+
+class RawUnpickler(pickle_compat.Unpickler):
+    def find_class(self, module, name):
+        if (module, name) not in RAW_GLOBALS:
+            raise pickle.UnpicklingError(f"unexpected global in the raw file: {module}.{name}")
+        return super().find_class(*RAW_GLOBALS[(module, name)])
+
+
+def load_raw():
+    """The full WM-811K table (811,457 rows) from the Kaggle zip."""
+    with zipfile.ZipFile(RAW_ZIP) as z, z.open(z.namelist()[0]) as f:
+        return RawUnpickler(f, encoding="latin1").load()
 
 
 def unwrap(value):
@@ -28,7 +60,7 @@ def unwrap(value):
 
 def main():
     t0 = time.time()
-    df = pd.read_pickle(RAW_ZIP, compression={"method": "zip"})
+    df = load_raw()
     print(f"loaded {len(df):,} rows in {time.time() - t0:.0f}s; columns: {list(df.columns)}")
 
     df["label"] = df["failureType"].map(unwrap)
