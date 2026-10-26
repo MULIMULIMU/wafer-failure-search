@@ -19,6 +19,9 @@
       combined review trigger (CNN and SVM disagree, or CNN uncertainty high) with the review share
       fixed at 10% per condition (spec S3b), against the classifier-only gate and random deferral at
       the same share. -> results/analysis/trigger.csv, trigger_per_wafer.csv
+  python operating_points.py trigger --signal msp --tag msp
+      the same with the CNN top probability, as the S3b text says (spec_check reads this one)
+      -> trigger_msp.csv, trigger_per_wafer_msp.csv
 """
 import argparse
 import json
@@ -254,6 +257,7 @@ def _escape(pred, y, review):
 
 def trigger(args):
     choice = json.loads((OUT / "uncertainty_choice.json").read_text())
+    signal = args.signal or choice["signal"]
     store = load("test")
     y = store["y"]
     rows, per_wafer = [], []
@@ -262,13 +266,13 @@ def trigger(args):
             # random deferral draws depend on the model and condition only, so adding models leaves other rows unchanged
             rng = np.random.default_rng([args.seed, zlib.crc32(key(m, knob, level).encode())])
             sig, pred = signals(store, m, knob, level, choice["temperatures"].get(m, 1.0))
-            u = sig[choice["signal"]] if choice["signal"] in sig else sig["msp"]
+            u = sig[signal] if signal in sig else sig["msp"]
             svm_pred = proba_of(store, "svm", knob, level).argmax(1)
             disagree = pred != svm_pred
             combined, gate, _, feasible = review_sets(u, disagree, args.share)
             rand_escapes = [_escape(pred, y, review_sets(u, disagree, args.share, rng)[2]) for _ in range(20)]
             esc_c = _escape(pred, y, combined) if feasible else np.nan
-            rows.append({"model": m, "family": family(m), "knob": knob, "level": level, "signal": choice["signal"],
+            rows.append({"model": m, "family": family(m), "knob": knob, "level": level, "signal": signal,
                          "disagreement_share": float(disagree.mean()), "feasible": bool(feasible),
                          "review_share_combined": float(combined.mean()) if feasible else float(disagree.mean()),
                          "escape_combined": esc_c, "escape_gate": _escape(pred, y, gate),
@@ -280,8 +284,9 @@ def trigger(args):
                                   "escape_combined": bool(feasible and not combined[i] and pred[i] == NONE),
                                   "escape_gate": bool(not gate[i] and pred[i] == NONE)})
     df = pd.DataFrame(rows)
-    df.to_csv(OUT / "trigger.csv", index=False)
-    pd.DataFrame(per_wafer).to_csv(OUT / "trigger_per_wafer.csv", index=False)
+    suffix = f"_{args.tag}" if args.tag else ""
+    df.to_csv(OUT / f"trigger{suffix}.csv", index=False)
+    pd.DataFrame(per_wafer).to_csv(OUT / f"trigger_per_wafer{suffix}.csv", index=False)
     cols = ["disagreement_share", "escape_no_review", "escape_random", "escape_gate", "escape_combined"]
     print(df.groupby(["family", "knob", "level"])[cols].mean().round(3).to_string())
 
@@ -302,6 +307,8 @@ def main():
     t.add_argument("--share", type=float, default=0.10)
     t.add_argument("--max-escape", type=float, default=0.05)
     t.add_argument("--seed", type=int, default=0)
+    t.add_argument("--signal", default="", help="CNN uncertainty signal (default: the one chosen on validation)")
+    t.add_argument("--tag", default="", help="suffix for the output files")
     args = ap.parse_args()
     {"cache": cache, "roc": roc, "uncertainty": uncertainty, "trigger": trigger}[args.cmd](args)
 

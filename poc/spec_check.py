@@ -7,7 +7,8 @@ Sources:
   S1        clean test macro-F1 (results/baselines, results/training) vs the baseline family mean
   S2,S4,S5  robustness rows (robustness_v4.py), default argmax decision
   S3a       results/analysis/roc.csv (ROC-tuned threshold at 5% false alarm)
-  S3b       results/analysis/trigger.csv (combined trigger, review share fixed at 10%)
+  S3b       results/analysis/trigger_msp.csv (combined trigger, review share fixed at 10%, with the
+            CNN top probability as the spec text says; before 10-25 the entropy version was read)
   S6        results/regression/<model>.json (clean-set accuracy; regressions once a model is accepted)
   S7        results/analysis/gap_<prefix>.csv (method level: plain augmentation, AugMix when present)
   S8        search summary: TPE+shrink found rate on defect targets vs the baseline family
@@ -71,7 +72,7 @@ def main():
     rows = pd.concat([pd.read_csv(ROOT / "results" / "robustness_v4" / f"{t}_rows.csv") for t in args.rows.split(",")])
     rows = rows.drop_duplicates(["model", "knob", "level"]).set_index(["model", "knob", "level"])
     roc = pd.read_csv(ROOT / "results" / "analysis" / "roc.csv").set_index(["model", "knob", "level"])
-    trig = pd.read_csv(ROOT / "results" / "analysis" / "trigger.csv").set_index(["model", "knob", "level"])
+    trig = pd.read_csv(ROOT / "results" / "analysis" / "trigger_msp.csv").set_index(["model", "knob", "level"])
     search = pd.concat([pd.read_csv(ROOT / "results" / "search" / f"summary_seed0_{t}.csv") for t in args.search.split(",")])
     search = search.drop_duplicates(["model", "method", "seed"])
     found = search[search["method"] == "tpe_shrink"].groupby("model")["found_rate_defect"].mean()
