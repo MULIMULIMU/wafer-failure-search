@@ -22,7 +22,7 @@ KNOBS = ["coarsen", "p_add", "p_drop", "occl_center", "occl_width"]
 
 def main():
     tags = sys.argv[1:]
-    rec = pd.concat([pd.read_csv(OUT / f"records_seed0_{t}.csv") for t in tags])
+    rec = pd.concat([pd.read_csv(OUT / f"records_seed0_{t}.csv") for t in tags], ignore_index=True)
     rec = rec[rec["failure"] & (rec["model"] == "cnn")]
     best = rec.loc[rec.groupby("wafer_id")["magnitude"].idxmin()].sort_values("true")
     maps, _ = wafer.load_processed()

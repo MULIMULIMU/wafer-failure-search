@@ -6,6 +6,10 @@ predicted, so the answer depends only on the picture.
       up to per-method failures from each search method (the smallest failure per wafer)
   python label_sheet.py make r2_remove r2_pass --name r25 --total 20 --min-overkill 8 --models cnn,svm
       `total` failures balanced over failure types, at least `min-overkill` of them overkill
+  python label_sheet.py make r5 --name r6 --per-method 15 --methods random,tpe_shrink,agent_v3p,agent_hybrid \
+      --overkill-from r2b_remove r2b_pass --repeat-from v3 --n-repeat 10
+      15 failures per listed method, plus the smallest overkill failure of every defect-free target
+      in the --overkill-from runs
   ... --repeat-from v3 --n-repeat 10
       also mix in items from an earlier batch, to measure repeatability (same person, same picture)
 
@@ -41,7 +45,8 @@ PER_SHEET = 12
 
 
 def _failures(tags, models, seeds):
-    rec = pd.concat([pd.read_csv(SEARCH / f"records_seed0_{t}.csv") for t in tags])
+    # ignore_index: every file starts its row numbers at 0, and the idxmin lookup below needs unique ones
+    rec = pd.concat([pd.read_csv(SEARCH / f"records_seed0_{t}.csv") for t in tags], ignore_index=True)
     rec = rec[rec["failure"] & rec["model"].isin(models) & rec["seed"].isin(seeds)].copy()
     if "occl_mode" not in rec:
         rec["occl_mode"] = "remove"
@@ -86,12 +91,19 @@ def _reference(out, maps, meta):
 
 def make(args):
     rng = np.random.default_rng(args.seed)
-    best = _failures(args.tags, args.models.split(","), [int(s) for s in args.seeds.split(",")])
+    models, seeds = args.models.split(","), [int(s) for s in args.seeds.split(",")]
+    best = _failures(args.tags, models, seeds)
+    if args.methods:
+        best = best[best["method"].isin(args.methods.split(","))]
     if args.total:
         items = _pick_balanced(best, args.total, args.min_overkill, rng)
     else:
         items = pd.concat(g.sample(n=min(args.per_method, len(g)), random_state=int(rng.integers(1 << 31)))
                           for _, g in best.groupby("method"))
+    if args.overkill_from:  # every defect-free target with an overkill failure in these runs, smallest one each
+        ok = _failures(args.overkill_from, models, seeds)
+        ok = ok[ok["failure_type"] == "overkill"]
+        items = pd.concat([items, ok.loc[ok.groupby("wafer_id")["magnitude"].idxmin()]], ignore_index=True)
     items = items.assign(repeat_of="")
     if args.repeat_from:
         old = pd.read_csv(LABELS / args.repeat_from / "key.csv")
@@ -189,6 +201,9 @@ def main():
     mk.add_argument("--per-method", type=int, default=8)
     mk.add_argument("--total", type=int, default=0, help="if set: this many items balanced over failure types")
     mk.add_argument("--min-overkill", type=int, default=0)
+    mk.add_argument("--methods", default="", help="only these search methods (default: all in the runs)")
+    mk.add_argument("--overkill-from", nargs="*", default=[],
+                    help="runs from which the smallest overkill failure of every defect-free target is added")
     mk.add_argument("--repeat-from", default="")
     mk.add_argument("--n-repeat", type=int, default=10)
     mk.add_argument("--name", default="v3")
