@@ -9,6 +9,11 @@ Names accepted by get_classifier():
   cnn_m<k>                       baseline recipe with model seed k (train_robust.py --knobs none)
   cnn_aug_<knobs>[_m<k>]         CNNs retrained with perturbation augmentation (train_robust.py)
   cnn_augmix_<knobs>[_m<k>]      CNNs trained with AugMix-style mixing and a consistency loss (train_augmix.py)
+  cnn_b3[_aug_<knobs>][_m<k>]    as cnn / cnn_aug_*, starting from the B3 pretrained encoder (train_robust.py --init)
+  cnn_aug_<knobs>[_fr][_fd|_fdc][_m<k>]  second repair round (train_feedback.py): fr = a fresh perturbation
+                                 draw every time an item is used, fd / fdc = mined failures fed back
+  <name>_tta8                    a CNN whose prediction is averaged over the 8 rotations by 90 degrees
+                                 and mirror images of its input
   <name>_cc<k>                   any of the above behind connected-component denoising with
                                  minimum cluster size k (wafer.remove_small_clusters)
   <name>_gate<c>                 any of the above, abstaining when its top probability is below
@@ -90,6 +95,40 @@ class CNNClassifier(Classifier):
         return e / e.sum(1, keepdims=True)
 
 
+class TTAClassifier(Classifier):
+    """Average a CNN's class probabilities over the 4 rotations by 90 degrees of its input and
+    their mirror images (8 views). The class of a wafer map does not depend on its orientation;
+    training only encourages that (random rotations and flips), this imposes it at inference."""
+
+    def __init__(self, base, views=8):
+        if views != 8:
+            raise ValueError("only 8 views (4 rotations x mirror image) are implemented")
+        self.base, self.name = base, f"{base.name}_tta{views}"
+
+    @staticmethod
+    def views(X):
+        for k in range(4):
+            R = np.rot90(X, k, axes=(2, 3))
+            yield np.ascontiguousarray(R)
+            yield np.ascontiguousarray(R[:, :, :, ::-1])
+
+    def inputs(self, maps):
+        return self.base.inputs(maps)
+
+    def proba(self, maps=None, batch=512, mc_dropout=False, X=None):
+        X = self.base.inputs(maps) if X is None else X
+        out = np.zeros((len(X), len(wafer.CLASSES)))
+        for V in self.views(X):
+            z = self.base.logits(X=V, batch=batch, mc_dropout=mc_dropout)
+            e = np.exp(z - z.max(1, keepdims=True))
+            out += e / e.sum(1, keepdims=True)
+        return out / 8
+
+    def logits(self, maps=None, batch=512, mc_dropout=False, X=None):
+        """Log of the averaged probabilities, so that softmax(logits) is the averaged prediction."""
+        return np.log(np.clip(self.proba(maps, batch, mc_dropout, X), 1e-12, 1.0))
+
+
 class DenoisedClassifier(Classifier):
     """Remove small failing-die clusters before handing the map to the base classifier."""
 
@@ -135,6 +174,9 @@ def get_classifier(name, seed=0):
     m = re.fullmatch(r"(.+)_cc(\d+)", name)
     if m:
         return DenoisedClassifier(get_classifier(m.group(1), seed), int(m.group(2)))
+    m = re.fullmatch(r"(.+)_tta(\d+)", name)
+    if m:
+        return TTAClassifier(get_classifier(m.group(1), seed), int(m.group(2)))
     if name == "svm":
         return SVMClassifier(seed)
     return CNNClassifier(seed, variant=name)

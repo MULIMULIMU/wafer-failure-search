@@ -12,12 +12,19 @@
   python regression.py accept --model cnn_aug_all
       record this model's per-fixture outcomes as the accepted reference (regression/accepted.csv);
       later models are checked for regressions: fixtures the accepted model passes but they fail
+  python regression.py matrix --pairs cnn:cnn_aug_all,cnn_aug_all:cnn_aug_all_ew1
+      for each pair of model families (before:after) and each model seed, from the per-fixture
+      outcomes of `run`: fixtures the change fixed (failed before, pass after) and fixtures it broke
+      (passed before, fail after), in total and by failure type; each family is also compared with
+      itself across model seeds (rows with before == after), which is the amount of change that
+      retraining alone produces -> results/analysis/regression_matrix.csv
 
 WM-811K is listed on Kaggle under CC0 (public domain); the fixture maps are a small subset of it.
 The original source is MIR Lab (Wu, Jang and Chen, IEEE TSM 2015).
 """
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -159,6 +166,50 @@ def accept(args):
     print(f"accepted {args.model}: {totals['passed']}/{totals['fixtures']} fixtures pass")
 
 
+def with_seed(family, k):
+    """Model name for model seed k: the _m<k> suffix goes before any _tta<n> / _cc<n> / _gate<c> wrapper."""
+    m = re.fullmatch(r"(.+?)((?:_tta\d+|_cc\d+|_gate\d+)*)", family)
+    return m.group(1) + (f"_m{k}" if k else "") + m.group(2)
+
+
+def fixed_and_broken(before, after):
+    """Counts for one pair of per-fixture outcome tables (columns fixture_id, passed,
+    baseline_failure_type): fixed = failed before and pass after; broken = the reverse."""
+    m = before[["fixture_id", "baseline_failure_type", "passed"]].merge(
+        after[["fixture_id", "passed"]], on="fixture_id", suffixes=("_before", "_after"))
+    fixed, broken = ~m["passed_before"] & m["passed_after"], m["passed_before"] & ~m["passed_after"]
+    row = {"fixtures": len(m), "pass_before": int(m["passed_before"].sum()), "pass_after": int(m["passed_after"].sum()),
+           "fixed": int(fixed.sum()), "broken": int(broken.sum())}
+    for t in ("escape", "misclass", "overkill"):
+        of_type = m["baseline_failure_type"] == t
+        row[f"fixed_{t}"], row[f"broken_{t}"] = int((fixed & of_type).sum()), int((broken & of_type).sum())
+    return row
+
+
+def matrix(args):
+    seeds = [int(s) for s in args.seeds.split(",")]
+    pairs = [tuple(p.split(":")) for p in args.pairs.split(",")]
+    todo = [(a, b, str(k), with_seed(a, k), with_seed(b, k)) for a, b in pairs for k in seeds]
+    # reference: two model seeds of the same recipe also differ on some fixtures, so every family is
+    # compared with itself across seeds; a change only stands out when it exceeds these counts
+    for fam in dict.fromkeys(f for pair in pairs for f in pair):
+        todo += [(fam, fam, f"{i}>{j}", with_seed(fam, i), with_seed(fam, j))
+                 for i, j in zip(seeds, seeds[1:] + seeds[:1]) if i != j]
+    rows = []
+    for a, b, label, ma, mb in todo:
+        pa, pb = OUT / f"{ma}.csv", OUT / f"{mb}.csv"
+        if not (pa.exists() and pb.exists()):
+            print(f"skipped {ma} -> {mb}: run `regression.py run` for both first")
+            continue
+        rows.append({"before": a, "after": b, "seed": label, **fixed_and_broken(pd.read_csv(pa), pd.read_csv(pb))})
+    df = pd.DataFrame(rows)
+    out = ROOT / "results" / "analysis"
+    out.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out / "regression_matrix.csv", index=False)
+    cols = ["pass_before", "pass_after", "fixed", "broken", "broken_escape", "broken_misclass", "broken_overkill"]
+    print(df.groupby(["before", "after"], sort=False)[cols].agg(["mean", "min", "max"]).round(1).to_string())
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -169,8 +220,11 @@ def main():
     for name in ("run", "accept"):
         p = sub.add_parser(name)
         p.add_argument("--model", required=True)
+    mx = sub.add_parser("matrix")
+    mx.add_argument("--pairs", required=True, help="before:after model families, comma-separated")
+    mx.add_argument("--seeds", default="0,1,2", help="model seeds; each pair is compared seed by seed")
     args = ap.parse_args()
-    {"build": build, "run": run, "accept": accept}[args.cmd](args)
+    {"build": build, "run": run, "accept": accept, "matrix": matrix}[args.cmd](args)
 
 
 if __name__ == "__main__":
