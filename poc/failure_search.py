@@ -34,6 +34,9 @@ v4 (formal experiment):
 - gated models may abstain (send the map to a person); an abstained query is never a failure
 - cap-free metrics: share of wafers with a valid failure of magnitude <= m within q queries
 - cost per valid failure (queries, seconds); a run_config.json next to the results
+
+Later additions: --budget larger than 40 for the budget sweep (budget_sweep.py), and --target-set 2
+for a second batch of targets that does not overlap with the original one (replication).
 """
 import argparse
 import itertools
@@ -258,7 +261,24 @@ METHODS = {"grid": grid_search, "random": random_search, "tpe": tpe_search, "tpe
 
 # ---------------------------------------------------------------- experiment
 
-def pick_targets(classifiers, per_class, n_none, seed, min_conf=0.9):
+def draw_targets(ok, y, per_class, n_none, seed, target_set=1):
+    """Positions of the chosen targets among the candidates: per_class of each defect class plus
+    n_none defect-free ones, drawn from the candidates marked ok. Set 1 is the original draw;
+    set 2 is drawn the same way from the candidates that set 1 left over, so the two sets do not
+    overlap (a second, independent batch for replicating a result)."""
+    chosen, used = [], set()
+    for k in range(1, target_set + 1):
+        rng = np.random.default_rng(seed + 2 + 1000 * (k - 1))
+        chosen = []
+        for c in range(len(CLASSES)):
+            pool = np.array([i for i in np.flatnonzero(ok & (y == c)) if i not in used], dtype=int)
+            n = n_none if c == NONE else per_class
+            chosen.extend(rng.choice(pool, size=min(n, len(pool)), replace=False))
+        used.update(int(i) for i in chosen)
+    return sorted(int(i) for i in chosen)
+
+
+def pick_targets(classifiers, per_class, n_none, seed, min_conf=0.9, target_set=1):
     """Wafers from the test lots that every reference classifier labels correctly with
     P(true) >= min_conf (keeps borderline or doubtfully labelled wafers out):
     per_class wafers of each defect class plus n_none defect-free wafers."""
@@ -267,13 +287,7 @@ def pick_targets(classifiers, per_class, n_none, seed, min_conf=0.9):
     for clf in classifiers:
         pr = clf.proba(maps)
         ok &= (pr.argmax(1) == y) & (pr[np.arange(len(y)), y] >= min_conf)
-    rng = np.random.default_rng(seed + 2)
-    chosen = []
-    for c in range(len(CLASSES)):
-        pool = np.flatnonzero(ok & (y == c))
-        n = n_none if c == NONE else per_class
-        chosen.extend(rng.choice(pool, size=min(n, len(pool)), replace=False))
-    return [(int(idx[i]), maps[i], int(y[i])) for i in sorted(chosen)]
+    return [(int(idx[i]), maps[i], int(y[i])) for i in draw_targets(ok, y, per_class, n_none, seed, target_set)]
 
 
 CHECKPOINTS = (10, 20, 40)
@@ -394,6 +408,8 @@ def main():
                     help="classifiers that must all label a target wafer correctly with P(true) >= --min-conf")
     ap.add_argument("--occlusion", choices=wafer.OCCLUSION_MODES, default="remove")
     ap.add_argument("--min-conf", type=float, default=0.9)
+    ap.add_argument("--target-set", type=int, choices=[1, 2], default=1,
+                    help="1: the original targets; 2: a second batch chosen by the same rule that does not overlap with them")
     ap.add_argument("--tag", default="")
     args = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
@@ -404,7 +420,7 @@ def main():
     model_names = list(dict.fromkeys(args.models.split(",") + args.target_models.split(",")))
     classifiers = dict(zip(model_names, get_classifiers(model_names, args.seed)))
     targets = pick_targets([classifiers[n] for n in args.target_models.split(",")],
-                           args.per_class, args.n_none, args.seed, args.min_conf)
+                           args.per_class, args.n_none, args.seed, args.min_conf, args.target_set)
     counts = pd.Series([CLASSES[y] for _, _, y in targets]).value_counts().to_dict()
     print(f"{len(targets)} target wafers ({args.occlusion} occlusion): {counts}", flush=True)
 
