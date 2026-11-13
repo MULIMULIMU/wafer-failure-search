@@ -9,8 +9,13 @@ input plus `jsd_weight` times the Jensen-Shannon divergence between the predicti
 input and the two views.
 
   --knobs all | no_noise | no_drop | no_coarsen | no_occl   (leave-one-out, as in train_robust.py)
+  --fresh-augmentation   build two new views every time a map is used. Without it a map gets the
+                         same pair of views whenever the same loader worker serves it (see
+                         AugMixDataset): at most `workers` different pairs over the whole
+                         training. With it this is the sensitivity check for that.
 
-Model names: cnn_augmix_<knobs>[_m<k>]. Outputs: models/<name>_seed<split>.pt, results/training/<name>.json
+Model names: cnn_augmix_<knobs>[_fr][_m<k>] (fr: fresh augmentation).
+Outputs: models/<name>_seed<split>.pt, results/training/<name>.json (as train_robust.py)
 """
 import argparse
 import json
@@ -33,7 +38,7 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 import wafer
 from runlog import RunConfig
 from train_baselines import MODELS, SmallCNN, predict_cnn, report
-from train_robust import KNOB_SETS, OUT
+from train_robust import KNOB_SETS, OUT, run_stem
 from wafer import BOUNDS, CLASSES
 
 
@@ -64,16 +69,28 @@ def augmix_input(m, rng, knobs, width=3, depth=3, alpha=1.0):
     return (b * wafer.cnn_input(m) + (1 - b) * mix).astype(np.float32)
 
 
+def augmix_name(knobs, model_seed, fresh=False):
+    return f"cnn_augmix_{knobs}" + ("_fr" if fresh else "") + (f"_m{model_seed}" if model_seed else "")
+
+
 class AugMixDataset(Dataset):
-    def __init__(self, maps, y, knobs):
-        self.maps, self.y, self.knobs = maps, torch.from_numpy(y), knobs
+    def __init__(self, maps, y, knobs, fresh=False):
+        self.maps, self.y, self.knobs, self.fresh = maps, torch.from_numpy(y), knobs, fresh
         self.geo = T.Compose([T.RandomRotation(180), T.RandomHorizontalFlip()])  # as the baseline
+        self.rng = None  # fresh: one generator per loader worker, made on first use in the worker
 
     def __len__(self):
         return len(self.maps)
 
     def __getitem__(self, i):
-        rng = np.random.default_rng([torch.initial_seed() % (1 << 32), i])
+        if self.fresh:  # a new pair of views every time
+            if self.rng is None:
+                self.rng = np.random.default_rng(torch.initial_seed() % (1 << 32))
+            rng = self.rng
+        else:
+            # one draw per (loader worker, item), as in train_robust.AugDataset: the persistent workers
+            # keep their seed, so a map gets at most `workers` different pairs of views over the training
+            rng = np.random.default_rng([torch.initial_seed() % (1 << 32), i])
         m = self.maps[i]
         views = [wafer.cnn_input(m), augmix_input(m, rng, self.knobs), augmix_input(m, rng, self.knobs)]
         stacked = self.geo(torch.from_numpy(np.stack(views)).flatten(0, 1))  # same geometry for all views
@@ -94,10 +111,12 @@ def main():
     ap.add_argument("--jsd-weight", type=float, default=12.0)
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--fresh-augmentation", action="store_true")
     args = ap.parse_args()
-    name = f"cnn_augmix_{args.knobs}" + (f"_m{args.model_seed}" if args.model_seed else "")
+    name = augmix_name(args.knobs, args.model_seed, args.fresh_augmentation)
+    stem = run_stem(name, args.split_seed)
     OUT.mkdir(parents=True, exist_ok=True)
-    rc = RunConfig(OUT / f"{name}_run_config.json", args)
+    rc = RunConfig(OUT / f"{stem}_run_config.json", args)
     torch.manual_seed(args.model_seed)
     t0 = time.time()
 
@@ -112,8 +131,8 @@ def main():
     g = torch.Generator().manual_seed(args.model_seed)
     sampler = WeightedRandomSampler(torch.from_numpy((1.0 / np.sqrt(np.maximum(counts, 1)))[y_tr]),
                                     num_samples=len(y_tr), replacement=True, generator=g)
-    dl = DataLoader(AugMixDataset([maps[i] for i in rows["train"]], y_tr, KNOB_SETS[args.knobs]),
-                    batch_size=128, sampler=sampler, num_workers=args.workers, persistent_workers=True)
+    ds = AugMixDataset([maps[i] for i in rows["train"]], y_tr, KNOB_SETS[args.knobs], args.fresh_augmentation)
+    dl = DataLoader(ds, batch_size=128, sampler=sampler, num_workers=args.workers, persistent_workers=True)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model = SmallCNN().to(device)
@@ -144,8 +163,9 @@ def main():
     torch.save(model.state_dict(), weights)
     res = report(name, y[rows["test"]], predict_cnn(model, X["test"], device).argmax(1))
     res.update({"knobs": KNOB_SETS[args.knobs], "jsd_weight": args.jsd_weight, "epochs": args.epochs, "log": log,
-                "best_val_macro_f1": best, "seconds": time.time() - t0})
-    (OUT / f"{name}.json").write_text(json.dumps(res, indent=1))
+                "fresh_augmentation": args.fresh_augmentation, "best_val_macro_f1": best,
+                "seconds": time.time() - t0})
+    (OUT / f"{stem}.json").write_text(json.dumps(res, indent=1))
     rc.save(model=name, weights=str(weights), test_macro_f1=res["macro_f1"], best_val_macro_f1=best)
     print(f"done in {time.time() - t0:.0f}s")
 

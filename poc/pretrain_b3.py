@@ -64,7 +64,9 @@ def masked_example(m, center_deg, width):
 
 
 class MaskedMaps(Dataset):
-    """fixed=True draws the same sector for a map every epoch (validation)."""
+    """fixed=True draws the same sector for a map every epoch (validation). Otherwise the sector
+    depends on (loader worker, map): the persistent workers keep their seed between epochs, so a
+    map gets at most `workers` different sectors over the pretraining."""
 
     def __init__(self, flat_path, shapes, offsets, idx, width, fixed=False):
         self.flat_path, self.shapes, self.offsets, self.idx = flat_path, shapes, offsets, idx

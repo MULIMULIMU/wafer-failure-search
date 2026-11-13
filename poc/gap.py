@@ -11,8 +11,11 @@ against the baseline CNN family at the standard level of t (mean over model seed
 The single-type models (cnn_aug_only_<type>) give the full transfer matrix: gain of the model
 trained on type s alone, measured on type t.
 
-  python gap.py --rows r1,r1_cross [--prefix cnn_aug]     (prefix: cnn_aug_augmix for AugMix models)
-Outputs: results/analysis/gap_<prefix>.csv and transfer_<prefix>.csv
+  python gap.py --rows r1,r1_cross [--prefix cnn_aug] [--suffix _fr] [--name <name>]
+--prefix cnn_augmix for the AugMix models; --suffix for a variant of the same families (the part
+of the family name after the knob set); --name for the rows of another data split or variant, so
+that the files of the first analysis are kept.
+Outputs: results/analysis/gap_<name>.csv and transfer_<name>.csv (<name>: the prefix by default)
 """
 import argparse
 import sys
@@ -56,28 +59,31 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--rows", default="r1,r1_cross")
     ap.add_argument("--prefix", default="cnn_aug")
+    ap.add_argument("--suffix", default="", help="family name ending after the knob set, e.g. _fr")
+    ap.add_argument("--name", default="", help="name of the output files (default: the prefix)")
     args = ap.parse_args()
+    name = args.name or args.prefix
     OUT.mkdir(parents=True, exist_ok=True)
     fam = family_means(args.rows.split(","))
     gap_rows = []
     for t, (suffix, levels) in TYPES.items():
-        g_in = gain(fam, f"{args.prefix}_all", levels)
-        g_out = gain(fam, f"{args.prefix}_no_{suffix}", levels)
+        g_in = gain(fam, f"{args.prefix}_all{args.suffix}", levels)
+        g_out = gain(fam, f"{args.prefix}_no_{suffix}{args.suffix}", levels)
         gap_rows.append({"type": t, "in_type_gain": g_in, "held_out_gain": g_out, "gap": g_in - g_out,
                          "relative_gap": (g_in - g_out) / g_in if g_in else float("nan"),
                          "S7_pass": (g_in - g_out) <= 0.5 * g_in if g_in > 0 else False})
     gap = pd.DataFrame(gap_rows)
-    gap.to_csv(OUT / f"gap_{args.prefix}.csv", index=False)
+    gap.to_csv(OUT / f"gap_{name}.csv", index=False)
     print(gap.round(3).to_string(index=False))
     trans = []
     for s, (s_suffix, _) in TYPES.items():
         row = {"trained_on": s}
         for t, (_, levels) in TYPES.items():
-            row[t] = gain(fam, f"{args.prefix}_only_{s_suffix}", levels)
+            row[t] = gain(fam, f"{args.prefix}_only_{s_suffix}{args.suffix}", levels)
         trans.append(row)
     trans = pd.DataFrame(trans)
     if trans.drop(columns="trained_on").notna().any().any():
-        trans.to_csv(OUT / f"transfer_{args.prefix}.csv", index=False)
+        trans.to_csv(OUT / f"transfer_{name}.csv", index=False)
         print(trans.round(3).to_string(index=False))
 
 
