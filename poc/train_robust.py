@@ -11,11 +11,15 @@ by the original, so the network is never taught a label the map no longer deserv
   --knobs only_<type>  a single type: with the leave-one-out models this gives the full
                        train-type x test-type cross-evaluation matrix
   --knobs none         no perturbation augmentation: the baseline recipe with another model seed
+  --init <weights>     start the convolutional layers from a pretrained encoder (B3: the
+                       masked-reconstruction weights from pretrain_b3.py); everything else as above
 
 The data split is fixed by --split-seed; --model-seed only changes initialisation, sampling
 and augmentation draws, so models with different model seeds are comparable.
 Model names: cnn_aug_<knobs>[_m<k>] (cnn[_m<k>] for --knobs none); model seed 0 has no suffix.
+With --init the names start with cnn_b3 (cnn_b3[_m<k>], cnn_b3_aug_<knobs>[_m<k>]).
 Outputs: models/<name>_seed<split>.pt, results/training/<name>.json and <name>_run_config.json
+(for a data split other than 0 the two result files are called <name>_split<k>...)
 """
 import argparse
 import json
@@ -57,14 +61,27 @@ KNOB_SETS = {
 }
 
 
-def model_name(knobs, model_seed, escape_weight=0.0):
-    base = "cnn" if knobs == "none" else f"cnn_aug_{knobs}"
+def model_name(knobs, model_seed, escape_weight=0.0, pretrained=False):
+    stem = "cnn_b3" if pretrained else "cnn"
+    base = stem if knobs == "none" else f"{stem}_aug_{knobs}"
     if escape_weight:
         base += f"_ew{escape_weight:g}"
     return base + (f"_m{model_seed}" if model_seed else "")
 
 
+def run_stem(name, split_seed):
+    """File name stem of the training results: the model name, plus the data split when it is not
+    split 0, so that the models of another split do not overwrite the results of split 0."""
+    return name if split_seed == 0 else f"{name}_split{split_seed}"
+
+
 NONE = wafer.CLASS_TO_ID["none"]
+
+
+def load_encoder(model, path):
+    """Copy the encoder of a pretrain_b3.py checkpoint into model.features (strict: same layers)."""
+    state = torch.load(path, map_location="cpu")
+    model.features.load_state_dict({k[len("encoder."):]: v for k, v in state.items() if k.startswith("encoder.")})
 
 
 def escape_penalty(logits, y):
@@ -101,7 +118,10 @@ class AugDataset(Dataset):
         return len(self.maps)
 
     def __getitem__(self, i):
-        # torch gives each worker a different seed every epoch, so augmentation is reproducible
+        # One draw per (loader worker, item). The workers are kept alive between epochs
+        # (persistent_workers) and keep their seed, so a map gets the same perturbation whenever the
+        # same worker serves it: at most `workers` different draws per map over the whole training.
+        # train_feedback.py --fresh-augmentation redraws every time (sensitivity check).
         rng = np.random.default_rng([torch.initial_seed() % (1 << 32), i])
         m = self.maps[i]
         if rng.random() < self.p_aug:
@@ -121,12 +141,14 @@ def main():
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--escape-weight", type=float, default=0.0,
                     help="weight of the escape penalty (mean P(none) on defect wafers); 0 = plain cross-entropy")
+    ap.add_argument("--init", default="", help="pretrained encoder weights (pretrain_b3.py output)")
     args = ap.parse_args()
     if args.knobs == "none":
         args.p_aug = 0.0
-    name = model_name(args.knobs, args.model_seed, args.escape_weight)
+    name = model_name(args.knobs, args.model_seed, args.escape_weight, pretrained=bool(args.init))
     OUT.mkdir(parents=True, exist_ok=True)
-    rc = RunConfig(OUT / f"{name}_run_config.json", args)
+    stem = run_stem(name, args.split_seed)
+    rc = RunConfig(OUT / f"{stem}_run_config.json", args)
     torch.manual_seed(args.model_seed)
     t0 = time.time()
 
@@ -147,7 +169,10 @@ def main():
     dl = DataLoader(ds, batch_size=128, sampler=sampler, num_workers=args.workers, persistent_workers=True)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = SmallCNN().to(device)
+    model = SmallCNN()
+    if args.init:
+        load_encoder(model, args.init)
+    model = model.to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=2e-3, total_steps=args.epochs * len(dl))
     loss_fn = nn.CrossEntropyLoss()
@@ -176,8 +201,8 @@ def main():
     torch.save(model.state_dict(), weights)
     res = report(name, y[rows["test"]], predict_cnn(model, X["test"], device).argmax(1))
     res.update({"knobs": KNOB_SETS[args.knobs], "p_aug": args.p_aug, "epochs": args.epochs, "log": log,
-                "best_val_macro_f1": best, "seconds": time.time() - t0})
-    (OUT / f"{name}.json").write_text(json.dumps(res, indent=1))
+                "init": args.init, "best_val_macro_f1": best, "seconds": time.time() - t0})
+    (OUT / f"{stem}.json").write_text(json.dumps(res, indent=1))
     rc.save(model=name, weights=str(weights), test_macro_f1=res["macro_f1"], best_val_macro_f1=best)
     print(f"done in {time.time() - t0:.0f}s")
 

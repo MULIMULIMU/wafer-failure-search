@@ -446,6 +446,22 @@ def test_b3_model_shapes_loss_and_encoder_transfer():
     SmallCNN().features.load_state_dict(model.encoder.state_dict())  # strict: same layers
 
 
+def test_b3_fine_tuning_starts_from_the_pretrained_encoder(tmp_path):
+    import torch
+    import pretrain_b3 as pb
+    import train_robust as tr
+    from train_baselines import SmallCNN
+    pre = pb.MaskedRecon()
+    torch.save(pre.state_dict(), tmp_path / "b3.pt")
+    model = SmallCNN()
+    tr.load_encoder(model, tmp_path / "b3.pt")
+    for a, b in zip(model.features.state_dict().values(), pre.encoder.state_dict().values()):
+        assert torch.equal(a, b)
+    assert tr.model_name("none", 0, pretrained=True) == "cnn_b3"
+    assert tr.model_name("no_occl", 2, pretrained=True) == "cnn_b3_aug_no_occl_m2"
+    assert tr.model_name("all", 1) == "cnn_aug_all_m1"  # names without --init unchanged
+
+
 def test_raw_unpickler_refuses_unlisted_globals():
     import io
     import pickle
