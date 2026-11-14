@@ -37,6 +37,13 @@ split the picture repeats: single-type models gain +0.02 to +0.15 on their own t
 when left out. One difference: for a lost sector, the model that never saw it keeps about 30 %
 of the gain there. No type reaches the target of keeping half.
 
+Searching the 24 leave-one-out and single-type models shows the same thing more sharply, on both
+lot splits: a model breaks where its training left a type out. Overkill on defect-free wafers
+depends only on training with lower resolution (5 to 29 % of defect-free targets with it, 76 to
+97 % without). Failures on defect wafers depend mostly on training with a lost sector (38 to
+47 % of targets with it, 54 to 61 % without, on the first split), and the smallest failures of
+a model that never saw a lost sector shift to that knob.
+
 ![Perturbation types and the leave-one-out matrix](docs/figures/overview.png)
 
 **3. The repaired model is harder to break, and that survives a stronger test.** After
@@ -49,6 +56,7 @@ added after these first results:
 | 40 queries per wafer (the planned comparison) | 58 % | 38 % | 20 points |
 | 320 queries per wafer | 73 % | 50 % | 24 points |
 | a second set of 80 target wafers, disjoint from the first | 54 % | 32 % | 22 points |
+| every eligible target, 363 defect wafers (class-balanced share) | 56 % | 35 % | 21 points |
 | only failures that repeat under new noise draws | 54 % | 33 % | 22 points |
 | a second lot split: new models, new target wafers | 54 % | 36 % | 18 points |
 
@@ -58,8 +66,10 @@ the model can be broken.
 ![Share of defect targets with a valid failure against the query budget](docs/figures/budget_sweep.png)
 
 **4. What is left is mostly escapes the model is confident about.** After the repair the
-failures sit in the small or local patterns (scratch, edge-local, local) and are mostly defect
-wafers called defect-free. Sending the 10 % least confident maps to review lowers the escape
+failures sit in the small or local patterns: on the 363 eligible defect targets a failure is
+still found on 74 % of scratch, 55 % of edge-local and 50 % of local wafers (90 %, 60 % and
+59 % before), against 8 % of edge-ring wafers. Most of these failures are defect wafers called
+defect-free. Sending the 10 % least confident maps to review lowers the escape
 rate by at most 2 points. Feeding the failures found on training lots back into training
 fixes 59 % of the previous model's failures (a plain retrain with another seed fixes 36 %),
 but a fresh search still finds a failure on 35 % of the targets, and clean macro-F1 drops by
@@ -309,6 +319,7 @@ are from that machine.
 | `poc/robustness_v4.py`, `poc/gap.py`, `poc/compare_families.py` | robustness curves per model family, the leave-one-out matrix, the generalization gap |
 | `poc/abstain.py`, `poc/operating_points.py`, `poc/recon_signal.py` | confidence gate; ROC operating points, uncertainty signals and the review trigger; reconstruction error as a review signal |
 | `poc/budget_sweep.py`, `poc/repeatability.py`, `poc/replay_failures.py`, `poc/compare_search.py` | checks on the search itself: larger query budgets, failures replayed under new noise draws and on other models, runs side by side |
+| `poc/search_by_recipe.py` | search results by training recipe (which knob the smallest failures use) and by defect class |
 | `poc/regression.py`, `poc/test_regression_suite.py` | regression suite on frozen failures; fixtures fixed and broken between two models |
 | `poc/spec_check.py`, `poc/choose_model.py` | pass / fail table against the test specification; the model family that goes on |
 | `poc/label_sheet.py` | blind labelling sheets and attribute agreement (repeatability) |
@@ -375,7 +386,8 @@ python -m pytest poc -q
   new draw every epoch. Redrawing every time changes macro-F1 by at most 0.006 in six
   conditions for plain augmentation (`cnn_aug_all_fr`) and 0.007 for AugMix
   (`cnn_augmix_all_fr`), and leaves the search result for plain augmentation unchanged.
-- The larger budgets, the second target set, the second lot split, the repeatability replay,
+- The larger budgets, the second target set, the full set of eligible targets, the second lot
+  split, the searches on the leave-one-out and single-type models, the repeatability replay,
   the failure feedback, the combined repairs and the averaging at test time were added after
   the first results were in; they are checks on the planned comparisons, not part of them.
 - The agent was run with one 4B model on one machine.

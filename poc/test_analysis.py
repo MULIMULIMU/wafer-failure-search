@@ -295,6 +295,53 @@ def test_model_choice_counts_items_and_breaks_ties_by_the_search():
     assert list(cm.rank(t)["family"]) == ["b", "a", "c"]      # a and b tie on items: the lower found rate wins
 
 
+def _search_outputs(model, found_by_wafer, true_by_wafer, knobs_by_wafer, clean_wrong=()):
+    """Per-wafer rows and failure records of one search run, as failure_search.py writes them."""
+    none = wafer.CLASS_TO_ID["none"]
+    pw, rec = [], []
+    for w, found in found_by_wafer.items():
+        pw.append({"model": model, "method": "tpe_shrink", "seed": 0, "wafer_id": w, "found": found, "has_escape": found,
+                   "true": true_by_wafer[w], "is_none": true_by_wafer[w] == none, "clean_correct": w not in clean_wrong})
+        for magnitude, knobs in knobs_by_wafer.get(w, []):
+            rec.append({"model": model, "method": "tpe_shrink", "seed": 0, "wafer_id": w, "failure": True, "magnitude": magnitude,
+                        "failure_type": "escape", **{"coarsen": 1, "p_add": 0.0, "p_drop": 0.0, "occl_width": 0.0, **knobs}})
+    return pd.DataFrame(pw), pd.DataFrame(rec)
+
+
+def test_search_by_recipe_names_the_knob_a_model_was_not_trained_on():
+    import search_by_recipe as sr
+    assert sr.recipe_knob("cnn_aug_no_coarsen") == ("held_out", "resolution")
+    assert sr.recipe_knob("cnn_aug_only_occl") == ("trained", "sector")
+    assert sr.recipe_knob("cnn_aug_all") == ("", "") and sr.recipe_knob("cnn") == ("", "")
+    true = {1: 0, 2: 0, 3: 0, 4: wafer.CLASS_TO_ID["none"]}
+    # wafer 1: two failures, the smaller one by lower resolution; wafer 2: none found; wafer 3: wrong when clean
+    pw, rec = _search_outputs("cnn_aug_no_coarsen_m1", {1: True, 2: False, 3: True, 4: False}, true,
+                              {1: [(1.5, {"p_drop": 0.3, "occl_width": 0.1}), (1.0, {"coarsen": 2})],
+                               3: [(0.2, {"p_add": 0.01})]}, clean_wrong=(3,))
+    t = sr.recipe_table(pw, rec).iloc[0]
+    assert t["family"] == "cnn_aug_no_coarsen" and t["targets_defect"] == 2      # wafer 3 is left out
+    assert t["found_rate_defect"] == pytest.approx(0.5) and t["found_rate_none"] == 0
+    assert t["held_out_share"] == 1.0 and t["smallest_by_resolution"] == 1.0 and np.isnan(t["trained_share"])
+    assert t["median_smallest_magnitude"] == 1.0
+
+
+def test_search_by_class_reports_pooled_and_class_balanced_shares():
+    import search_by_recipe as sr
+    none = wafer.CLASS_TO_ID["none"]
+    true = {1: 0, 2: 0, 3: 0, 4: 1, 5: none}
+    pw, _ = _search_outputs("cnn", {1: True, 2: False, 3: False, 4: True, 5: True}, true, {})
+    pw["le1_q20"], pw["le1_q40"] = False, pw["wafer_id"] == 4       # only wafer 4 has a failure of magnitude <= 1
+    by_class, total = sr.class_tables(pw)
+    assert total.iloc[0]["found_rate_defect_magnitude_le1"] == pytest.approx(0.25) and "found_rate_defect_magnitude_le1_q20" not in total
+    rates = by_class.set_index("class")["found_rate"]
+    assert rates["Center"] == pytest.approx(1 / 3) and rates["Donut"] == 1 and by_class.set_index("class").loc["Center", "wafers"] == 3
+    t = total.iloc[0]
+    assert t["defect_wafers"] == 4 and t["defect_free_wafers"] == 1
+    assert t["found_rate_defect_pooled"] == pytest.approx(0.5)                    # 2 of 4 wafers
+    assert t["found_rate_defect_class_balanced"] == pytest.approx((1 / 3 + 1) / 2)  # mean of the two classes
+    assert t["found_rate_none"] == 1
+
+
 def test_mined_failures_are_loaded_for_one_model_seed_only(tmp_path, monkeypatch):
     import train_feedback as tf
     monkeypatch.setattr(tf, "FEEDBACK", tmp_path)
