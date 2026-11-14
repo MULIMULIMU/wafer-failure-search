@@ -21,6 +21,8 @@ and augmentation draws, so models with different model seeds are comparable.
 Model names: cnn_aug_<knobs>[_m<k>] (cnn[_m<k>] for --knobs none); model seed 0 has no suffix.
 With --init the names start with cnn_b3 (cnn_b3[_m<k>], cnn_b3_aug_<knobs>[_m<k>]).
 With --arch resnet18 they start with resnet18 (resnet18[_m<k>], resnet18_aug_<knobs>[_m<k>]).
+With --min-dies N, _ge<N> comes before the seed (cnn_ge1000_m1, cnn_aug_all_ge1000): models trained
+only on wafers with at least N dies, for the test on wafers with a coarser die grid (size_shift.py).
 Outputs: models/<name>_seed<split>.pt, results/training/<name>.json and <name>_run_config.json
 (for a data split other than 0 the two result files are called <name>_split<k>...)
 """
@@ -64,12 +66,21 @@ KNOB_SETS = {
 }
 
 
-def model_name(knobs, model_seed, escape_weight=0.0, pretrained=False, arch="cnn"):
+def model_name(knobs, model_seed, escape_weight=0.0, pretrained=False, arch="cnn", min_dies=0):
     stem = "cnn_b3" if pretrained else arch
     base = stem if knobs == "none" else f"{stem}_aug_{knobs}"
     if escape_weight:
         base += f"_ew{escape_weight:g}"
+    if min_dies:
+        base += f"_ge{min_dies}"
     return base + (f"_m{model_seed}" if model_seed else "")
+
+
+def split_rows(split, n_die, min_dies=0):
+    """Row numbers of the train / val / test wafers of a split file. With min_dies, only the wafers
+    with at least that many dies: a model that has never seen a wafer with a coarser die grid."""
+    keep = split["used"].to_numpy() & (np.asarray(n_die) >= min_dies)
+    return {s: np.flatnonzero((split["split"] == s).to_numpy() & keep) for s in ("train", "val", "test")}
 
 
 def run_stem(name, split_seed):
@@ -146,12 +157,15 @@ def main():
                     help="weight of the escape penalty (mean P(none) on defect wafers); 0 = plain cross-entropy")
     ap.add_argument("--init", default="", help="pretrained encoder weights (pretrain_b3.py output)")
     ap.add_argument("--arch", choices=NETWORKS, default="cnn", help="the network (train_baselines.NETWORKS)")
+    ap.add_argument("--min-dies", type=int, default=0,
+                    help="train, validate and test only on wafers with at least this many dies (size_shift.py)")
     args = ap.parse_args()
     if args.init and args.arch != "cnn":
         ap.error("--init: the pretrained encoder has the layers of the small CNN")
     if args.knobs == "none":
         args.p_aug = 0.0
-    name = model_name(args.knobs, args.model_seed, args.escape_weight, pretrained=bool(args.init), arch=args.arch)
+    name = model_name(args.knobs, args.model_seed, args.escape_weight, pretrained=bool(args.init), arch=args.arch,
+                      min_dies=args.min_dies)
     OUT.mkdir(parents=True, exist_ok=True)
     stem = run_stem(name, args.split_seed)
     rc = RunConfig(OUT / f"{stem}_run_config.json", args)
@@ -160,7 +174,7 @@ def main():
 
     maps, meta = wafer.load_processed()
     split = pd.read_csv(wafer.PROCESSED / f"split_seed{args.split_seed}.csv")  # the baseline's exact rows
-    rows = {s: np.flatnonzero((split["split"] == s) & split["used"]) for s in ("train", "val", "test")}
+    rows = split_rows(split, meta["n_die"], args.min_dies)
     y = meta["y"].to_numpy()
     X = {s: np.stack(Parallel(n_jobs=-1, batch_size=256)(delayed(wafer.cnn_input)(maps[i]) for i in rows[s]))
          for s in ("val", "test")}

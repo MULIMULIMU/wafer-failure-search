@@ -481,6 +481,19 @@ def test_the_start_of_a_model_name_says_which_network_it_is():
     assert tr.model_name("all", 1) == "cnn_aug_all_m1"  # the small CNN keeps its names
 
 
+def test_training_can_be_limited_to_wafers_with_many_dies():
+    import pandas as pd
+    import train_baselines as tb
+    import train_robust as tr
+    split = pd.DataFrame({"split": ["train", "train", "val", "test", "test"], "used": [True, True, True, True, False]})
+    n_die = [500, 1200, 1500, 2000, 3000]
+    assert {s: r.tolist() for s, r in tr.split_rows(split, n_die).items()} == {"train": [0, 1], "val": [2], "test": [3]}
+    assert tr.split_rows(split, n_die, min_dies=1000)["train"].tolist() == [1]  # the wafer with 500 dies is left out
+    assert tr.model_name("none", 0, min_dies=1000) == "cnn_ge1000"
+    assert tr.model_name("all", 1, min_dies=1000) == "cnn_aug_all_ge1000_m1"
+    assert isinstance(tb.network("cnn_aug_all_ge1000_m1"), tb.SmallCNN)
+
+
 def test_raw_unpickler_refuses_unlisted_globals():
     import io
     import pickle

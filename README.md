@@ -109,7 +109,20 @@ models, against 0.67 and 0.74 for one network before and after retraining.
 
 ![The small CNN and a ResNet-18 side by side: search, frozen failures, leave-one-out](docs/figures/two_networks.png)
 
-**7. An LLM agent as a search method, and as a system under test.** A single-tool search agent
+**7. On a shift that is in the data, the synthetic perturbation helps, but only in part.**
+WM-811K holds products with very different die counts, so "lower resolution" can be asked
+about without a synthetic perturbation. Small CNNs trained only on wafers with at least 1,000
+dies score 0.933 macro-F1 on such wafers from test lots and 0.625 on the 15,279 wafers with
+fewer than 600 dies, tested as they are (7 classes, mean of six seeds); about two thirds of
+the added errors are overkill. Training with the four synthetic perturbations lifts this to
+0.701, and the gain comes from lower resolution alone: without it in training the score is
+0.608. That closes about a quarter of the gap to models that have seen small wafers (0.911),
+while on the synthetic perturbation the same augmentation gains +0.234. On wafers with 600 to
+999 dies it changes nothing (0.826 against 0.827). A wafer size is not only a resolution:
+products also differ in the defects they show. Three of the six seeds were added after the
+first three varied between 0.65 and 0.76.
+
+**8. An LLM agent as a search method, and as a system under test.** A single-tool search agent
 (Qwen3-4B, run locally) is comparable to TPE at equal budget: the pre-registered variant (v3p)
 finds a failure on 64 % of 32 targets, TPE with a shrink step on 57 %. It pays about 1,050
 tokens and 9 s per failure found, against 0.02 s for TPE. 20 to 30 % of its queries go to
@@ -329,6 +342,7 @@ are from that machine.
 | `cnn_aug_all_fd`, `cnn_aug_all_fdc` | failures found on training lots fed back into training; the same in order of perturbation magnitude |
 | `cnn_aug_all_fr`, `cnn_augmix_all_fr` | controls: augmentation redrawn every time a map is used |
 | `resnet18`, `resnet18_aug_<set>` | a second, larger device under test: the ResNet-18 layout with a 3x3 stem (11.2 million parameters, 19 times the small CNN), trained with the same recipes and no tuning |
+| `cnn_ge1000`, `cnn_aug_<set>_ge1000` | trained only on wafers with at least 1,000 dies, for the test on wafers with fewer dies |
 | `<name>_cc2`, `<name>_tta8`, `<name>_gate<k>` | wrappers on any model: isolated failing dies removed first; probabilities averaged over 8 rotations and mirrors; low-confidence maps sent to review |
 
 `_m1` and `_m2` after a family name are the second and third model seed.
@@ -349,6 +363,7 @@ are from that machine.
 | `poc/robustness_v4.py`, `poc/gap.py`, `poc/compare_families.py` | robustness curves per model family, the leave-one-out matrix, the generalization gap |
 | `poc/abstain.py`, `poc/operating_points.py`, `poc/recon_signal.py` | confidence gate; ROC operating points, uncertainty signals and the review trigger; reconstruction error as a review signal |
 | `poc/budget_sweep.py`, `poc/repeatability.py`, `poc/replay_failures.py`, `poc/compare_search.py` | checks on the search itself: larger query budgets, failures replayed under new noise draws and on other models, runs side by side |
+| `poc/size_shift.py` | a shift that is in the data: models trained on wafers with many dies, tested unperturbed on wafers with fewer |
 | `poc/search_by_recipe.py` | search results by training recipe (which knob the smallest failures use), by defect class, and by wafer (do two model families break on the same wafers) |
 | `poc/regression.py`, `poc/test_regression_suite.py` | regression suite on frozen failures; fixtures fixed and broken between two models |
 | `poc/spec_check.py`, `poc/choose_model.py` | pass / fail table against the test specification; the model family that goes on (`--name` writes a table of its own, used for the second device under test) |
@@ -402,6 +417,9 @@ python -I poc/agent_tables.py --tag r5
 # a second lot split: --seed 1 for train_baselines, robustness_v4 and failure_search, --split-seed 1 for train_robust
 # a second device under test: the same steps with model names resnet18, resnet18_aug_all, ...
 python -I poc/train_robust.py --arch resnet18 --knobs all --model-seed 0  # also: none, no_coarsen, no_occl; seeds 1, 2
+# a shift that is in the data: train on wafers with at least 1000 dies, test on the others as they are
+python -I poc/train_robust.py --knobs all --model-seed 0 --min-dies 1000   # also: none, no_coarsen; seeds 1 to 5
+python -I poc/size_shift.py --models cnn_ge1000,cnn_aug_all_ge1000,cnn_aug_no_coarsen_ge1000,cnn,cnn_aug_all
 python -m pytest poc -q
 ```
 
@@ -415,14 +433,15 @@ python -m pytest poc -q
 - The specification was written after a feasibility check of the repair step, though before
   the repaired models were searched again.
 - Augmentation and search draw from the same family of perturbations, so "harder to break"
-  means harder within that family.
+  means harder within that family. The one check outside it (wafers with fewer dies, finding 7)
+  shows a partial carry-over, not an equivalence.
 - In the augmentation retraining a training map saw at most 8 fixed perturbation draws, not a
   new draw every epoch. Redrawing every time changes macro-F1 by at most 0.006 in six
   conditions for plain augmentation (`cnn_aug_all_fr`) and 0.007 for AugMix
   (`cnn_augmix_all_fr`), and leaves the search result for plain augmentation unchanged.
 - The larger budgets, the second target set, the full set of eligible targets, the second lot
   split, the searches on the leave-one-out and single-type models, the repeatability replay,
-  the failure feedback, the combined repairs, the averaging at test time and the second network
-  were added after the first results were in; they are checks on the planned comparisons, not
-  part of them.
+  the failure feedback, the combined repairs, the averaging at test time, the second network
+  and the test on wafers with fewer dies were added after the first results were in; they are
+  checks on the planned comparisons, not part of them.
 - The agent was run with one 4B model on one machine.

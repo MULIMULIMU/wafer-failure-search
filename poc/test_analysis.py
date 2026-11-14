@@ -392,6 +392,28 @@ def test_search_by_wafer_says_whether_two_families_break_on_the_same_wafers():
     assert t.loc["cnn_aug_all", "rank_correlation"] == pytest.approx(-0.943, abs=1e-3)  # the other wafers break
 
 
+def test_size_shift_groups_wafers_and_keeps_training_wafers_out_of_the_test():
+    import size_shift as ss
+    assert list(ss.size_group([439, 599, 600, 999, 1000, 22372])) == ["small", "small", "medium", "medium", "large", "large"]
+    assert ss.large_only("cnn_aug_all_ge1000_m1") and ss.large_only("cnn_ge1000") and not ss.large_only("cnn_aug_all_m1")
+    assert ss.family("cnn_aug_no_coarsen_ge1000_m2") == "cnn_aug_no_coarsen_ge1000"
+    group = np.array(["large", "large", "medium", "medium", "small", "small"])
+    in_test = np.array([True, False, True, False, True, False])
+    rows = {(g, s): m.tolist() for g, s, m in ss.evaluation_rows(group, in_test, "cnn_ge1000")}
+    assert rows[("large", "test lots")] == [True, False, False, False, False, False]  # never the large wafers it trained on
+    assert rows[("small", "all lots")] == [False, False, False, False, True, True]
+    assert rows[("small", "test lots")] == [False, False, False, False, True, False]
+    scopes = {(g, s) for g, s, _ in ss.evaluation_rows(group, in_test, "cnn_aug_all")}  # trained on all sizes: test lots only
+    assert scopes == {("large", "test lots"), ("medium", "test lots"), ("small", "test lots")}
+    none = wafer.CLASS_TO_ID["none"]
+    # class 1 has a single wafer in the second group: left out of macro-F1, still listed
+    assert ss.common_classes([np.array([0, 0, 1, 1, none, none]), np.array([0, 0, 1, none, none])], min_wafers=2) == [0, none]
+    m = ss.metrics(np.array([0, 0, 1, none, none]), np.array([0, none, 0, none, 0]), [0, none])
+    assert m["escape_rate"] == pytest.approx(1 / 3) and m["misclass_rate"] == pytest.approx(1 / 3)
+    assert m["overkill_rate"] == pytest.approx(1 / 2) and m["f1_Donut"] == 0
+    assert m["f1_Center"] == pytest.approx(0.4) and m["macro_f1"] == pytest.approx((0.4 + 0.5) / 2)
+
+
 def test_mined_failures_are_loaded_for_one_model_seed_only(tmp_path, monkeypatch):
     import train_feedback as tf
     monkeypatch.setattr(tf, "FEEDBACK", tmp_path)
