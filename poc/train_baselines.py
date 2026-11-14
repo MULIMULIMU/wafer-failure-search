@@ -50,6 +50,52 @@ class SmallCNN(nn.Module):
         return self.head(self.features(x))
 
 
+class ResidualBlock(nn.Module):
+    """Two 3x3 convolutions with a skip connection (the basic block of ResNet-18)."""
+
+    def __init__(self, cin, cout, stride):
+        super().__init__()
+        self.body = nn.Sequential(nn.Conv2d(cin, cout, 3, stride, 1, bias=False), nn.BatchNorm2d(cout), nn.ReLU(),
+                                  nn.Conv2d(cout, cout, 3, 1, 1, bias=False), nn.BatchNorm2d(cout))
+        self.skip = nn.Identity()
+        if stride != 1 or cin != cout:
+            self.skip = nn.Sequential(nn.Conv2d(cin, cout, 1, stride, bias=False), nn.BatchNorm2d(cout))
+
+    def forward(self, x):
+        return torch.relu(self.body(x) + self.skip(x))
+
+
+class ResNet18(nn.Module):
+    """A second, larger device under test: the ResNet-18 layout (4 stages of 2 residual blocks,
+    widths 64 to 512) with a 3x3 stem and no downsampling before the first stage, as is usual for
+    small inputs. 11.2 million parameters, 19 times the small CNN; the head is the small CNN's."""
+
+    def __init__(self, n_classes=9, widths=(64, 128, 256, 512)):
+        super().__init__()
+        layers = [nn.Conv2d(2, widths[0], 3, padding=1, bias=False), nn.BatchNorm2d(widths[0]), nn.ReLU()]
+        cin = widths[0]
+        for i, w in enumerate(widths):
+            layers += [ResidualBlock(cin, w, 1 if i == 0 else 2), ResidualBlock(w, w, 1)]
+            cin = w
+        self.features = nn.Sequential(*layers)
+        self.head = nn.Sequential(nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Dropout(0.3), nn.Linear(cin, n_classes))
+
+    def forward(self, x):
+        return self.head(self.features(x))
+
+
+NETWORKS = {"cnn": SmallCNN, "resnet18": ResNet18}
+
+
+def network(name):
+    """The network a model name stands for: the part of the name before the first underscore
+    (cnn_aug_all_m1 -> the small CNN, resnet18_aug_all -> ResNet-18)."""
+    kind = name.split("_")[0]
+    if kind not in NETWORKS:
+        raise ValueError(f"{name}: a model name starts with one of {sorted(NETWORKS)}")
+    return NETWORKS[kind]()
+
+
 class MapDataset(Dataset):
     def __init__(self, X, y, augment=False):
         self.X, self.y = torch.from_numpy(X), torch.from_numpy(y)

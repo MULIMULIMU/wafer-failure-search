@@ -12,7 +12,13 @@
                           specification, read from results/analysis/roc.csv (mean of the model seeds)
     anytime_r5.png        share of targets with a valid failure against queries used, per search method
     repeatability.png     how often the regression fixtures fail again under new noise draws
+    two_networks.png      the small CNN and the ResNet-18 side by side: defect targets with a valid
+                          failure before and after retraining (the same targets); frozen failures of the
+                          small baseline that pass (for the small baseline itself, the two seeds the
+                          failures were not found on); gain in macro-F1 with a perturbation type in
+                          training against left out
 """
+import json
 import sys
 from pathlib import Path
 
@@ -24,7 +30,8 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm
-from matplotlib.patches import Rectangle
+from matplotlib.patches import Patch, Rectangle
+from matplotlib.ticker import PercentFormatter
 from scipy.special import softmax
 from sklearn.metrics import roc_curve
 
@@ -190,9 +197,82 @@ def repeatability():
     plt.close(fig)
 
 
+def two_networks():
+    search_path = RES / "analysis" / "search_resnet18.csv"
+    if not search_path.exists():
+        return
+    nets = [("small CNN", "0.58 M parameters", "cnn", "r3_remove"), ("ResNet-18", "11.2 M parameters", "resnet18", "r3_resnet18")]
+    recipes = [("", BASE), ("_aug_all", REPAIRED)]
+    x, w = np.arange(len(nets)), 0.36
+    fig, axes = plt.subplots(1, 3, figsize=(13, 4.2), gridspec_kw={"width_ratios": [1, 1, 1.35]})
+
+    ax = axes[0]  # the search, on the targets the small baseline is confident about
+    s = pd.read_csv(search_path)
+    s = s[s["method"] == "tpe_shrink"].set_index(["tag", "family"])
+    for k, (suffix, color) in enumerate(recipes):
+        for xi, (_, _, base, tag) in zip(x, nets):
+            row = s.loc[(tag, base + suffix)]
+            at, mean, std = xi + (k - 0.5) * w, row["found_rate_defect_mean"], row["found_rate_defect_std"]
+            ax.bar(at, mean, w * 0.94, yerr=std, color=color, error_kw={"lw": 1, "capsize": 2.5, "ecolor": INK})
+            ax.text(at, mean + std + 0.015, f"{mean:.0%}", ha="center", fontsize=9, color=INK)
+    ax.set_ylim(0, 0.85)
+    ax.yaxis.set_major_formatter(PercentFormatter(1.0))
+    ax.set_title("defect wafers with a valid failure found\n(the same 64 target wafers, 40 queries each)", fontsize=9.5, loc="left")
+
+    ax = axes[1]  # the regression suite; the small baseline's first seed is the model the failures were found on
+    models = {"cnn": ["cnn_m1", "cnn_m2"]}
+    for k, (suffix, color) in enumerate(recipes):
+        for xi, (_, _, base, _) in zip(x, nets):
+            fam = base + suffix
+            passed = [json.loads((RES / "regression" / f"{m}.json").read_text())["passed"]
+                      for m in models.get(fam, [fam, fam + "_m1", fam + "_m2"])]
+            at = xi + (k - 0.5) * w
+            ax.bar(at, np.mean(passed), w * 0.94, color=color)
+            ax.plot(np.linspace(at - 0.07, at + 0.07, len(passed)), passed, "o", ms=4.5, mfc="white", mec=INK, mew=0.9)
+            ax.text(at, max(passed) + 3.5, f"{np.mean(passed):.0f}", ha="center", fontsize=9, color=INK)
+    ax.axhline(119, color=INK, lw=0.8, ls=":")
+    ax.set_ylim(0, 128)
+    ax.set_yticks([0, 30, 60, 90, 119])
+    ax.set_title("frozen failures of the small baseline that pass\n(of 119; dots: model seeds)", fontsize=9.5, loc="left")
+
+    for ax in axes[:2]:
+        ax.set_xticks(x, [f"{name}\n{size}" for name, size, _, _ in nets], fontsize=9)
+
+    ax = axes[2]  # leave-one-out: the two types with a large gain
+    types = [("coarsen", "lower resolution"), ("occl", "sector loss")]
+    centers = []
+    for i, (t, _) in enumerate(types):
+        for j, (_, _, base, _) in enumerate(nets):
+            g = pd.read_csv(RES / "analysis" / f"gap_{base}_aug.csv").set_index("type").loc[t]
+            centers.append(i * 2.5 + j)
+            for at, v, style in [(centers[-1] - 0.2, g["in_type_gain"], {"color": REPAIRED}),
+                                 (centers[-1] + 0.2, g["held_out_gain"], {"color": "white", "edgecolor": REPAIRED, "hatch": "//"})]:
+                ax.bar(at, v, w * 0.94, **style)
+                ax.text(at, max(v, 0) + 0.004, f"{v:+.3f}", ha="center", fontsize=8.5, color=INK)
+    ax.axhline(0, color=INK, lw=0.8)
+    ax.set_ylim(-0.02, 0.2)
+    ax.set_yticks(np.arange(0, 0.21, 0.05))
+    ax.set_xticks(centers, [name for name, _, _, _ in nets] * len(types), fontsize=9)
+    ax.set_xticks([i * 2.5 + 0.5 for i in range(len(types))], [f"\n{label}" for _, label in types], minor=True, fontsize=9)
+    ax.set_title("gain in macro-F1 over the network's own baseline\n(perturbation at test time; mean of 3 model seeds)", fontsize=9.5, loc="left")
+
+    for ax in axes:
+        ax.grid(alpha=0.3, axis="y")
+        ax.set_axisbelow(True)
+        ax.tick_params(axis="x", which="both", length=0)
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+    fig.legend(handles=[Patch(color=BASE, label="baseline"), Patch(color=REPAIRED, label="retrained with all four perturbation types"),
+                        Patch(facecolor="white", edgecolor=REPAIRED, hatch="//", label="retrained with all types but the one tested")],
+               loc="lower center", ncol=3, frameon=False, fontsize=9)
+    fig.tight_layout(rect=(0, 0.07, 1, 1))
+    fig.savefig(OUT / "two_networks.png", dpi=160, facecolor="white")
+    plt.close(fig)
+
+
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    for draw in (transfer_matrix, gap, roc, anytime_r5, repeatability):
+    for draw in (transfer_matrix, gap, roc, anytime_r5, repeatability, two_networks):
         draw()
         print(f"{draw.__name__} done")
     print(f"saved to {OUT}")

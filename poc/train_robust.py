@@ -13,11 +13,14 @@ by the original, so the network is never taught a label the map no longer deserv
   --knobs none         no perturbation augmentation: the baseline recipe with another model seed
   --init <weights>     start the convolutional layers from a pretrained encoder (B3: the
                        masked-reconstruction weights from pretrain_b3.py); everything else as above
+  --arch resnet18      the same recipe with the larger network (train_baselines.ResNet18): a second
+                       device under test, to see which results depend on the small CNN
 
 The data split is fixed by --split-seed; --model-seed only changes initialisation, sampling
 and augmentation draws, so models with different model seeds are comparable.
 Model names: cnn_aug_<knobs>[_m<k>] (cnn[_m<k>] for --knobs none); model seed 0 has no suffix.
 With --init the names start with cnn_b3 (cnn_b3[_m<k>], cnn_b3_aug_<knobs>[_m<k>]).
+With --arch resnet18 they start with resnet18 (resnet18[_m<k>], resnet18_aug_<knobs>[_m<k>]).
 Outputs: models/<name>_seed<split>.pt, results/training/<name>.json and <name>_run_config.json
 (for a data split other than 0 the two result files are called <name>_split<k>...)
 """
@@ -40,7 +43,7 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
 import wafer
 from runlog import RunConfig
-from train_baselines import MODELS, SmallCNN, predict_cnn, report
+from train_baselines import MODELS, NETWORKS, predict_cnn, report
 from wafer import BOUNDS, CLASSES, ROOT
 
 OUT = ROOT / "results" / "training"
@@ -61,8 +64,8 @@ KNOB_SETS = {
 }
 
 
-def model_name(knobs, model_seed, escape_weight=0.0, pretrained=False):
-    stem = "cnn_b3" if pretrained else "cnn"
+def model_name(knobs, model_seed, escape_weight=0.0, pretrained=False, arch="cnn"):
+    stem = "cnn_b3" if pretrained else arch
     base = stem if knobs == "none" else f"{stem}_aug_{knobs}"
     if escape_weight:
         base += f"_ew{escape_weight:g}"
@@ -142,10 +145,13 @@ def main():
     ap.add_argument("--escape-weight", type=float, default=0.0,
                     help="weight of the escape penalty (mean P(none) on defect wafers); 0 = plain cross-entropy")
     ap.add_argument("--init", default="", help="pretrained encoder weights (pretrain_b3.py output)")
+    ap.add_argument("--arch", choices=NETWORKS, default="cnn", help="the network (train_baselines.NETWORKS)")
     args = ap.parse_args()
+    if args.init and args.arch != "cnn":
+        ap.error("--init: the pretrained encoder has the layers of the small CNN")
     if args.knobs == "none":
         args.p_aug = 0.0
-    name = model_name(args.knobs, args.model_seed, args.escape_weight, pretrained=bool(args.init))
+    name = model_name(args.knobs, args.model_seed, args.escape_weight, pretrained=bool(args.init), arch=args.arch)
     OUT.mkdir(parents=True, exist_ok=True)
     stem = run_stem(name, args.split_seed)
     rc = RunConfig(OUT / f"{stem}_run_config.json", args)
@@ -169,7 +175,7 @@ def main():
     dl = DataLoader(ds, batch_size=128, sampler=sampler, num_workers=args.workers, persistent_workers=True)
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = SmallCNN()
+    model = NETWORKS[args.arch]()
     if args.init:
         load_encoder(model, args.init)
     model = model.to(device)

@@ -85,7 +85,31 @@ of the repairs tried afterwards (escape penalty, AugMix, pretraining, denoising,
 feedback, rotation and mirror averaging at test time) meets more items than plain four-type
 augmentation.
 
-**6. An LLM agent as a search method, and as a system under test.** A single-tool search agent
+**6. A network 19 times larger gives the same picture.** The whole procedure was run, unchanged,
+on a second device under test: the ResNet-18 layout (11.2 million parameters against 0.58
+million), trained with the same recipes and no tuning. It scores the same on clean data (0.938
+against 0.937 macro-F1) and is no harder to break. On the same 64 defect targets the search
+finds a failure on 68 % for its baseline (small CNN: 58 %); on a second target set, chosen with
+the larger baseline's own confidence, on 59 % (small CNN: 55 %). The extra failures are on
+center and edge-ring wafers, and a larger share of its smallest failures use a lost sector
+(45 % against 33 %). Of the 119 failures frozen on the small baseline, 87 to 91 also fail on the
+larger one, as many as on another seed of the small CNN.
+
+After retraining with all four types the two networks give the same numbers: a failure on 38 %
+and 38 % of the defect targets of the first set and on 32 % and 32 % of the second, 89 to 94 of
+the frozen failures passing (small CNN: 87 to 94), and the same number of required
+specification items met. Left out of training, lower resolution gains nothing on the larger
+network either (+0.168 when trained on, -0.004 when left out); a lost sector keeps about 30 %
+of its gain, as on the second lot split. Its leave-one-out models break where the small CNN's
+do: overkill on 92 % of the defect-free targets without lower resolution in training (small
+CNN: 95 %), a failure on 53 % of the defect targets without a lost sector (54 %). The two
+networks also break on the same wafers: per wafer, the share of search runs that find a failure
+has a rank correlation of 0.86 between the two baselines and 0.95 between the two retrained
+models, against 0.67 and 0.74 for one network before and after retraining.
+
+![The small CNN and a ResNet-18 side by side: search, frozen failures, leave-one-out](docs/figures/two_networks.png)
+
+**7. An LLM agent as a search method, and as a system under test.** A single-tool search agent
 (Qwen3-4B, run locally) is comparable to TPE at equal budget: the pre-registered variant (v3p)
 finds a failure on 64 % of 32 targets, TPE with a shrink step on 57 %. It pays about 1,050
 tokens and 9 s per failure found, against 0.02 s for TPE. 20 to 30 % of its queries go to
@@ -167,6 +191,11 @@ each of three seeds:
 S1 is on the boundary for the best family: the limit is 0.927 and its seeds score 0.926 to
 0.929. `poc/choose_model.py` applies the rule, fixed before these results, for which family
 goes on to the review stage: most required items met, ties broken by the search result.
+
+The ResNet-18 models are a second device under test, not candidates for that choice. Judged
+against the same limits in a table of their own (`poc/spec_check.py --name resnet18`), the
+baseline meets 3 / 3 / 3 items and the retrained network 6 / 7 / 7 (fails S3b; S4 on one seed):
+the same totals as the small CNN.
 
 The regression suite (`regression/`, `poc/regression.py`) holds the smallest valid failure of
 the baseline CNN on each target wafer, 119 fixtures with their maps, and a clean set of 221
@@ -299,6 +328,7 @@ are from that machine.
 | `cnn_b3`, `cnn_b3_aug_<set>` | the encoder first trained to restore a removed sector on unlabeled maps |
 | `cnn_aug_all_fd`, `cnn_aug_all_fdc` | failures found on training lots fed back into training; the same in order of perturbation magnitude |
 | `cnn_aug_all_fr`, `cnn_augmix_all_fr` | controls: augmentation redrawn every time a map is used |
+| `resnet18`, `resnet18_aug_<set>` | a second, larger device under test: the ResNet-18 layout with a 3x3 stem (11.2 million parameters, 19 times the small CNN), trained with the same recipes and no tuning |
 | `<name>_cc2`, `<name>_tta8`, `<name>_gate<k>` | wrappers on any model: isolated failing dies removed first; probabilities averaged over 8 rotations and mirrors; low-confidence maps sent to review |
 
 `_m1` and `_m2` after a family name are the second and third model seed.
@@ -308,7 +338,7 @@ are from that machine.
 | Path | Contents |
 |---|---|
 | `poc/wafer.py` | data loading, lot split, Wu features, CNN input, perturbations, validity rules |
-| `poc/train_baselines.py`, `poc/train_robust.py` | baselines; augmentation retraining with model seeds |
+| `poc/train_baselines.py`, `poc/train_robust.py` | baselines and the two networks; augmentation retraining with model seeds (`--arch resnet18` for the larger network) |
 | `poc/train_augmix.py` | AugMix-style mixing with a consistency loss |
 | `poc/prepare_unlabeled.py`, `poc/pretrain_b3.py` | masked-reconstruction pretraining of the CNN encoder on the unlabeled maps |
 | `poc/mine_failures.py`, `poc/train_feedback.py` | second repair round: failures found on training lots are fed back into training |
@@ -319,9 +349,9 @@ are from that machine.
 | `poc/robustness_v4.py`, `poc/gap.py`, `poc/compare_families.py` | robustness curves per model family, the leave-one-out matrix, the generalization gap |
 | `poc/abstain.py`, `poc/operating_points.py`, `poc/recon_signal.py` | confidence gate; ROC operating points, uncertainty signals and the review trigger; reconstruction error as a review signal |
 | `poc/budget_sweep.py`, `poc/repeatability.py`, `poc/replay_failures.py`, `poc/compare_search.py` | checks on the search itself: larger query budgets, failures replayed under new noise draws and on other models, runs side by side |
-| `poc/search_by_recipe.py` | search results by training recipe (which knob the smallest failures use) and by defect class |
+| `poc/search_by_recipe.py` | search results by training recipe (which knob the smallest failures use), by defect class, and by wafer (do two model families break on the same wafers) |
 | `poc/regression.py`, `poc/test_regression_suite.py` | regression suite on frozen failures; fixtures fixed and broken between two models |
-| `poc/spec_check.py`, `poc/choose_model.py` | pass / fail table against the test specification; the model family that goes on |
+| `poc/spec_check.py`, `poc/choose_model.py` | pass / fail table against the test specification; the model family that goes on (`--name` writes a table of its own, used for the second device under test) |
 | `poc/label_sheet.py` | blind labelling sheets and attribute agreement (repeatability) |
 | `poc/vulnerability.py`, `poc/report_figures.py` | which class is vulnerable to which perturbation; figures |
 | `poc/test_wafer.py`, `poc/test_analysis.py` | unit tests |
@@ -370,6 +400,8 @@ python -I poc/spec_check.py --models cnn,cnn_m1,cnn_m2,cnn_aug_all,cnn_aug_all_m
 python -I poc/failure_search.py --models cnn --per-class 4 --n-none 0 --methods random,tpe_shrink,agent_v3,agent_v3p,agent_hybrid --agent-repeats 2 --tag r5
 python -I poc/agent_tables.py --tag r5
 # a second lot split: --seed 1 for train_baselines, robustness_v4 and failure_search, --split-seed 1 for train_robust
+# a second device under test: the same steps with model names resnet18, resnet18_aug_all, ...
+python -I poc/train_robust.py --arch resnet18 --knobs all --model-seed 0  # also: none, no_coarsen, no_occl; seeds 1, 2
 python -m pytest poc -q
 ```
 
@@ -377,6 +409,8 @@ python -m pytest poc -q
 
 - One dataset. The leave-one-out matrix and the search were repeated on a second lot split;
   everything else, including the specification, rests on the first.
+- Two networks, both convolutional and trained from scratch (the small CNN and a ResNet-18).
+  The limits of S1 and S8 and the frozen failures were set on the small one.
 - The validity rules were checked by a single labeller.
 - The specification was written after a feasibility check of the repair step, though before
   the repaired models were searched again.
@@ -388,6 +422,7 @@ python -m pytest poc -q
   (`cnn_augmix_all_fr`), and leaves the search result for plain augmentation unchanged.
 - The larger budgets, the second target set, the full set of eligible targets, the second lot
   split, the searches on the leave-one-out and single-type models, the repeatability replay,
-  the failure feedback, the combined repairs and the averaging at test time were added after
-  the first results were in; they are checks on the planned comparisons, not part of them.
+  the failure feedback, the combined repairs, the averaging at test time and the second network
+  were added after the first results were in; they are checks on the planned comparisons, not
+  part of them.
 - The agent was run with one 4B model on one machine.

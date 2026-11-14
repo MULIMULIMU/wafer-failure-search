@@ -13,6 +13,9 @@ Sources:
   S7        results/analysis/gap_<prefix>.csv (method level: plain augmentation, AugMix when present)
   S8        search summary: TPE+shrink found rate on defect targets vs the baseline family
 Output: results/spec/spec_table.csv (one row per model and check) and spec_summary.csv.
+With --name <name> the two files are spec_table_<name>.csv and spec_summary_<name>.csv: a table of
+its own for another group of models (the larger network), judged against the same limits; the
+main table is left as it is and the S7 rows, which belong to a training method, stay in it.
 """
 import argparse
 import json
@@ -67,7 +70,9 @@ def main():
     ap.add_argument("--models", required=True)
     ap.add_argument("--rows", default="r1,r1_ew")
     ap.add_argument("--search", default="r3_remove")
+    ap.add_argument("--name", default="", help="write spec_table_<name>.csv and spec_summary_<name>.csv instead")
     args = ap.parse_args()
+    suffix = f"_{args.name}" if args.name else ""
     spec = json.loads(SPEC.read_text(encoding="utf-8"))
     rows = pd.concat([pd.read_csv(ROOT / "results" / "robustness_v4" / f"{t}_rows.csv") for t in args.rows.split(",")])
     rows = rows.drop_duplicates(["model", "knob", "level"]).set_index(["model", "knob", "level"])
@@ -124,7 +129,7 @@ def main():
     limit = spec["S7"]["max_gap_fraction"]
     for method, prefix in GAP_METHODS.items():
         path = ROOT / "results" / "analysis" / f"gap_{prefix}.csv"
-        if not path.exists():
+        if args.name or not path.exists():
             continue
         for _, g in pd.read_csv(path).iterrows():
             out.append({"model": f"method: {method}", "family": prefix, "id": "S7", "level": "should",
@@ -133,13 +138,13 @@ def main():
 
     t = pd.DataFrame(out)
     OUT.mkdir(parents=True, exist_ok=True)
-    t.to_csv(OUT / "spec_table.csv", index=False)
+    t.to_csv(OUT / f"spec_table{suffix}.csv", index=False)
     shall = t[t["level"] == "shall"]
     summary = shall.groupby("model")["result"].agg(
         passed=lambda r: int((r == "PASS").sum()), failed=lambda r: int((r == "FAIL").sum()),
         not_available=lambda r: int((r == "N/A").sum())).reset_index()
     summary["accepted"] = (summary["failed"] == 0) & (summary["not_available"] == 0)
-    summary.to_csv(OUT / "spec_summary.csv", index=False)
+    summary.to_csv(OUT / f"spec_summary{suffix}.csv", index=False)
     print(summary.to_string(index=False))
     fails = shall[shall["result"] == "FAIL"].groupby(["family", "id"]).size().unstack(fill_value=0)
     print(fails.to_string())

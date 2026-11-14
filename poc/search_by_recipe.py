@@ -1,4 +1,4 @@
-"""Search results by training recipe and by defect class, from the outputs of failure_search.py.
+"""Search results by training recipe, by defect class and by wafer, from the outputs of failure_search.py.
 
   python search_by_recipe.py recipes --tags r3_remove,r3_recipes [--split 0] [--name recipes]
       One row per model family (training recipe) and search method: share of defect targets with a
@@ -10,13 +10,21 @@
       it was not trained on among the defect targets; for a family trained on a single type,
       `trained_share` is the share of that type.
       -> results/analysis/search_recipes_<name>.csv
-  python search_by_recipe.py classes --tag r3_pool [--split 0] [--name pool]
+  python search_by_recipe.py classes --tag r3_pool [--also-in r3_other] [--split 0] [--name pool]
       One row per model family, method and class: number of target wafers, share with a valid
       failure and share with an escape (mean and std over model seeds); and per family and method
       the share over all defect targets, pooled and class-balanced (mean of the per-class shares,
       the quantity the 8-per-class target sets estimate), and the share with a failure no larger
-      than magnitude 0.5, 1 and 2.
+      than magnitude 0.5, 1 and 2. --tag takes one run, or several runs of different models
+      (comma-separated). With --also-in only the target wafers that are also targets of that run
+      are kept: models searched on different target sets are then compared on the wafers the two
+      sets share.
       -> results/analysis/search_classes_<name>.csv and search_classes_<name>_total.csv
+  python search_by_recipe.py wafers --tag r3_remove,r3_resnet18 --pairs cnn:resnet18 [--name resnet18]
+      One row per method, model family and target wafer: the share of the search runs (model
+      seeds x repeats) that found a valid failure. Then, per pair of families, whether they break
+      on the same wafers: the rank correlation of these shares over the defect targets.
+      -> results/analysis/search_wafers_<name>.csv and search_wafers_<name>_pairs.csv
 
 Targets a model already gets wrong unperturbed are left out, as in the search summaries.
 """
@@ -47,7 +55,7 @@ def family(name):
 
 def recipe_knob(fam):
     """("held_out" | "trained", knob) for a leave-one-out or single-type family, else ("", "")."""
-    m = re.fullmatch(r"cnn_aug_(no|only)_(noise|drop|coarsen|occl)", fam)
+    m = re.fullmatch(r"[a-z0-9]+_aug_(no|only)_(noise|drop|coarsen|occl)", fam)
     return (("held_out" if m.group(1) == "no" else "trained"), TYPE_KNOB[m.group(2)]) if m else ("", "")
 
 
@@ -122,8 +130,51 @@ def class_tables(per_wafer):
     return pd.DataFrame(by_class), pd.DataFrame(totals)
 
 
+def wafer_shares(per_wafer):
+    """Per method, model family and target wafer: the share of the runs that found a valid failure."""
+    pw = per_wafer[per_wafer["clean_correct"]].copy()
+    pw["family"] = pw["model"].map(family)
+    g = pw.groupby(["method", "family", "wafer_id", "true", "is_none"])["found"]
+    return g.agg(found_share="mean", runs="size").reset_index()
+
+
+def family_agreement(shares, pairs):
+    """Do two model families break on the same wafers? Spearman rank correlation of the per-wafer
+    shares over the defect targets both were searched on, per method."""
+    rows = []
+    defect = shares[~shares["is_none"]]
+    for method, m in defect.groupby("method"):
+        wide = m.pivot(index="wafer_id", columns="family", values="found_share")
+        for a, b in pairs:
+            both = wide[[a, b]].dropna()
+            rows.append({"method": method, "family_a": a, "family_b": b, "defect_wafers": len(both),
+                         "rank_correlation": both[a].rank().corr(both[b].rank()),
+                         "found_share_a": both[a].mean(), "found_share_b": both[b].mean(),
+                         "mean_abs_difference": (both[a] - both[b]).abs().mean()})
+    return pd.DataFrame(rows)
+
+
+def shared_targets(per_wafer, other):
+    """The rows of the target wafers that are also targets of another run."""
+    return per_wafer[per_wafer["wafer_id"].isin(set(other["wafer_id"]))]
+
+
 def _read(kind, tag, split):
     return pd.read_csv(SEARCH / f"{kind}_seed{split}_{tag}.csv")
+
+
+def read_runs(kind, tags, split):
+    """The files of several runs as one table. Each model may be in one of the runs only: its rows
+    from two runs (two target sets) would be averaged together."""
+    frames, run_of = [], {}
+    for tag in tags:
+        f = _read(kind, tag, split)
+        for model in f["model"].unique():
+            if model in run_of:
+                raise SystemExit(f"{model} is in both {run_of[model]} and {tag}: give runs of different models")
+            run_of[model] = tag
+        frames.append(f)
+    return pd.concat(frames, ignore_index=True)
 
 
 def main():
@@ -134,9 +185,15 @@ def main():
     r.add_argument("--split", type=int, default=0, help="data split of the runs")
     r.add_argument("--name", default="recipes")
     c = sub.add_parser("classes")
-    c.add_argument("--tag", required=True)
+    c.add_argument("--tag", required=True, help="search run, or several runs of different models, comma-separated")
+    c.add_argument("--also-in", default="", help="keep only the target wafers that are also targets of this run")
     c.add_argument("--split", type=int, default=0)
     c.add_argument("--name", default="pool")
+    w = sub.add_parser("wafers")
+    w.add_argument("--tag", required=True, help="search run, or several runs of different models, comma-separated")
+    w.add_argument("--pairs", required=True, help="pairs of model families to compare, a:b comma-separated")
+    w.add_argument("--split", type=int, default=0)
+    w.add_argument("--name", default="wafers")
     args = ap.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     pd.set_option("display.width", 250)
@@ -148,8 +205,17 @@ def main():
         t.to_csv(OUT / f"search_recipes_{args.name}.csv", index=False)
         show = t[t["method"] == "tpe_shrink"].sort_values("found_rate_defect").drop(columns=["method", "targets_defect"])
         print(show.round(3).to_string(index=False))
+    elif args.command == "wafers":
+        shares = wafer_shares(read_runs("per_wafer", args.tag.split(","), args.split))
+        pairs = family_agreement(shares, [tuple(p.split(":")) for p in args.pairs.split(",")])
+        shares.to_csv(OUT / f"search_wafers_{args.name}.csv", index=False)
+        pairs.to_csv(OUT / f"search_wafers_{args.name}_pairs.csv", index=False)
+        print(pairs.round(3).to_string(index=False))
     else:
-        by_class, totals = class_tables(_read("per_wafer", args.tag, args.split))
+        per_wafer = read_runs("per_wafer", args.tag.split(","), args.split)
+        if args.also_in:
+            per_wafer = shared_targets(per_wafer, _read("per_wafer", args.also_in, args.split))
+        by_class, totals = class_tables(per_wafer)
         by_class.to_csv(OUT / f"search_classes_{args.name}.csv", index=False)
         totals.to_csv(OUT / f"search_classes_{args.name}_total.csv", index=False)
         print(totals.round(3).to_string(index=False))

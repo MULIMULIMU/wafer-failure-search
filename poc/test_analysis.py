@@ -259,6 +259,16 @@ def test_results_of_another_split_get_their_own_files():
     assert run_stem("cnn_aug_all_m1", 1) == "cnn_aug_all_m1_split1"
 
 
+def test_gains_are_measured_against_the_named_baseline_family():
+    import gap
+    means = [("cnn", 0.50), ("cnn_aug_all", 0.70), ("resnet18", 0.60), ("resnet18_aug_all", 0.75)]
+    fam = pd.DataFrame([{"family": f, "knob": "coarsen", "level": 2.0, "mean": v} for f, v in means])
+    levels = [("coarsen", 2.0)]
+    assert gap.gain(fam, "cnn_aug_all", levels) == pytest.approx(0.20)                   # the small CNN by default
+    assert gap.gain(fam, "resnet18_aug_all", levels, "resnet18") == pytest.approx(0.15)  # each network against its own baseline
+    assert np.isnan(gap.gain(fam, "resnet18_aug_no_noise", levels, "resnet18"))          # a family that was not trained
+
+
 def test_search_tables_read_the_split_in_front_of_the_tag(tmp_path, monkeypatch):
     import compare_search as cs
     monkeypatch.setattr(cs, "SEARCH", tmp_path)
@@ -313,6 +323,7 @@ def test_search_by_recipe_names_the_knob_a_model_was_not_trained_on():
     assert sr.recipe_knob("cnn_aug_no_coarsen") == ("held_out", "resolution")
     assert sr.recipe_knob("cnn_aug_only_occl") == ("trained", "sector")
     assert sr.recipe_knob("cnn_aug_all") == ("", "") and sr.recipe_knob("cnn") == ("", "")
+    assert sr.recipe_knob("resnet18_aug_no_occl") == ("held_out", "sector")      # the same for the larger network
     true = {1: 0, 2: 0, 3: 0, 4: wafer.CLASS_TO_ID["none"]}
     # wafer 1: two failures, the smaller one by lower resolution; wafer 2: none found; wafer 3: wrong when clean
     pw, rec = _search_outputs("cnn_aug_no_coarsen_m1", {1: True, 2: False, 3: True, 4: False}, true,
@@ -340,6 +351,45 @@ def test_search_by_class_reports_pooled_and_class_balanced_shares():
     assert t["found_rate_defect_pooled"] == pytest.approx(0.5)                    # 2 of 4 wafers
     assert t["found_rate_defect_class_balanced"] == pytest.approx((1 / 3 + 1) / 2)  # mean of the two classes
     assert t["found_rate_none"] == 1
+
+
+def test_search_by_class_can_be_limited_to_the_targets_another_run_shares(tmp_path, monkeypatch):
+    import search_by_recipe as sr
+    true = {1: 0, 2: 0, 3: 1, 4: 1, 5: wafer.CLASS_TO_ID["none"], 6: 0}
+    small, _ = _search_outputs("cnn", {1: True, 2: False, 3: True, 4: True, 5: True}, true, {})
+    large, _ = _search_outputs("resnet18", {1: True, 2: True, 3: True, 4: False, 5: False}, true, {})
+    other, _ = _search_outputs("resnet18", {2: True, 4: True, 5: True, 6: True}, true, {})  # the same model on another target set
+    monkeypatch.setattr(sr, "SEARCH", tmp_path)
+    for tag, t in [("small", small), ("large", large), ("other", other)]:
+        t.to_csv(tmp_path / f"per_wafer_seed0_{tag}.csv", index=False)
+    both = sr.read_runs("per_wafer", ["small", "large"], 0)
+    assert len(both) == 10
+    _, total = sr.class_tables(sr.shared_targets(both, other))  # wafers 2, 4 and 5 are in both target sets
+    t = total.set_index("family")
+    assert t.loc["cnn", "defect_wafers"] == 2 and t.loc["resnet18", "defect_wafers"] == 2
+    assert t.loc["cnn", "found_rate_defect_pooled"] == pytest.approx(0.5)       # wafer 4, not wafer 2
+    assert t.loc["resnet18", "found_rate_defect_pooled"] == pytest.approx(0.5)  # wafer 2, not wafer 4
+    assert t.loc["cnn", "found_rate_none"] == 1 and t.loc["resnet18", "found_rate_none"] == 0
+    with pytest.raises(SystemExit):  # one model in two runs: its two target sets would be averaged together
+        sr.read_runs("per_wafer", ["large", "other"], 0)
+
+
+def test_search_by_wafer_says_whether_two_families_break_on_the_same_wafers():
+    import search_by_recipe as sr
+    true = {1: 0, 2: 0, 3: 1, 4: 1, 5: wafer.CLASS_TO_ID["none"]}
+    runs = [_search_outputs("cnn", {1: True, 2: True, 3: False, 4: False, 5: True}, true, {})[0],
+            _search_outputs("cnn_m1", {1: True, 2: False, 3: False, 4: False, 5: True}, true, {}, clean_wrong=(4,))[0],
+            _search_outputs("resnet18", {1: True, 2: True, 3: False, 4: False, 5: False}, true, {})[0],
+            _search_outputs("cnn_aug_all", {1: False, 2: False, 3: True, 4: True, 5: False}, true, {})[0]]
+    shares = sr.wafer_shares(pd.concat(runs, ignore_index=True))
+    s = shares.set_index(["family", "wafer_id"])
+    assert s.loc[("cnn", 2), "found_share"] == 0.5 and s.loc[("cnn", 2), "runs"] == 2
+    assert s.loc[("cnn", 4), "runs"] == 1  # cnn_m1 gets wafer 4 wrong unperturbed: that run is left out
+    t = sr.family_agreement(shares, [("cnn", "resnet18"), ("cnn", "cnn_aug_all")]).set_index("family_b")
+    assert t.loc["resnet18", "defect_wafers"] == 4  # the defect-free wafer is not counted
+    assert t.loc["resnet18", "found_share_a"] == pytest.approx((1 + 0.5 + 0 + 0) / 4)
+    assert t.loc["resnet18", "rank_correlation"] == pytest.approx(0.943, abs=1e-3)      # the same wafers break
+    assert t.loc["cnn_aug_all", "rank_correlation"] == pytest.approx(-0.943, abs=1e-3)  # the other wafers break
 
 
 def test_mined_failures_are_loaded_for_one_model_seed_only(tmp_path, monkeypatch):

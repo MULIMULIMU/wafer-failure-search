@@ -462,6 +462,25 @@ def test_b3_fine_tuning_starts_from_the_pretrained_encoder(tmp_path):
     assert tr.model_name("all", 1) == "cnn_aug_all_m1"  # names without --init unchanged
 
 
+def test_the_start_of_a_model_name_says_which_network_it_is():
+    import torch
+    import train_baselines as tb
+    import train_robust as tr
+    assert isinstance(tb.network("cnn_aug_all_m1"), tb.SmallCNN) and isinstance(tb.network("cnn_b3"), tb.SmallCNN)
+    net = tb.network("resnet18_aug_no_occl_m2")
+    assert isinstance(net, tb.ResNet18)
+    assert sum(p.numel() for p in net.parameters()) == 11_172_873  # the ResNet-18 layout with a 2-channel 3x3 stem
+    with torch.no_grad():
+        x = torch.zeros(2, 2, 64, 64)
+        assert net.eval().features(x).shape == (2, 512, 8, 8)  # no downsampling in the stem, three stages halve the map
+        assert net(x).shape == (2, 9)
+    with pytest.raises(ValueError):
+        tb.network("vgg_aug_all")
+    assert tr.model_name("none", 0, arch="resnet18") == "resnet18"
+    assert tr.model_name("no_coarsen", 2, arch="resnet18") == "resnet18_aug_no_coarsen_m2"
+    assert tr.model_name("all", 1) == "cnn_aug_all_m1"  # the small CNN keeps its names
+
+
 def test_raw_unpickler_refuses_unlisted_globals():
     import io
     import pickle

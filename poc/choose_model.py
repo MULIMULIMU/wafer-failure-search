@@ -7,6 +7,11 @@ model when all of its checks pass. The family with the most passed items is chos
 the family with the lower share of defect targets on which TPE+shrink finds a failure (mean over
 the model seeds, from the search summaries). Families with fewer than --seeds models are left out.
 Output: results/analysis/model_choice.csv, best family first
+
+  python choose_model.py --name resnet18 --search r3_resnet18
+The same count for a table written by spec_check.py --name (another device under test). Its
+families are not candidates of the rule above: model_choice_<name>.csv only puts their counts
+next to the main table.
 """
 import argparse
 import sys
@@ -50,8 +55,10 @@ def main():
     ap.add_argument("--search", default="r3_remove,r3_augmix,r3_b3,r3_b3_ref,r3_fr,r3_combo,r3_tta,r3_fd",
                     help="search runs with the TPE+shrink found rate of the families, comma-separated")
     ap.add_argument("--seeds", type=int, default=3, help="model seeds a family needs to be a candidate")
+    ap.add_argument("--name", default="", help="count the items of spec_table_<name>.csv; no family is chosen")
     args = ap.parse_args()
-    t = items_passed(pd.read_csv(SPEC_TABLE))
+    suffix = f"_{args.name}" if args.name else ""
+    t = items_passed(pd.read_csv(SPEC_TABLE.with_name(f"spec_table{suffix}.csv")))
     t = t[t["model_seeds"] >= args.seeds]
     s = family_table(args.search.split(","))
     s = s[s["method"] == "tpe_shrink"].drop_duplicates("family")  # a family in several runs: the first run
@@ -59,9 +66,10 @@ def main():
         columns={"tag": "search", "found_rate_defect_mean": "found_rate_defect"}), on="family", how="left")
     t = rank(t)
     OUT.mkdir(parents=True, exist_ok=True)
-    t.to_csv(OUT / "model_choice.csv", index=False)
+    t.to_csv(OUT / f"model_choice{suffix}.csv", index=False)
     print(t.round(3).to_string(index=False))
-    print(f"chosen: {t['family'].iloc[0]}")
+    if not args.name:
+        print(f"chosen: {t['family'].iloc[0]}")
 
 
 if __name__ == "__main__":

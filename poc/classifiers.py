@@ -12,6 +12,8 @@ Names accepted by get_classifier():
   cnn_b3[_aug_<knobs>][_m<k>]    as cnn / cnn_aug_*, starting from the B3 pretrained encoder (train_robust.py --init)
   cnn_aug_<knobs>[_fr][_fd|_fdc][_m<k>]  second repair round (train_feedback.py): fr = a fresh perturbation
                                  draw every time an item is used, fd / fdc = mined failures fed back
+  resnet18[_aug_<knobs>][_m<k>]  as cnn / cnn_aug_*, with the larger network (train_robust.py --arch resnet18);
+                                 the part of a name before the first underscore says which network it is
   <name>_tta8                    a CNN whose prediction is averaged over the 8 rotations by 90 degrees
                                  and mirror images of its input
   <name>_cc<k>                   any of the above behind connected-component denoising with
@@ -29,7 +31,7 @@ import torch
 from joblib import Parallel, delayed
 
 import wafer
-from train_baselines import MODELS, SmallCNN
+from train_baselines import MODELS, network
 
 GATES = wafer.ROOT / "results" / "training" / "gates.json"
 
@@ -65,7 +67,7 @@ class CNNClassifier(Classifier):
     def __init__(self, seed=0, device=None, variant="cnn"):
         self.name = variant
         self.device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.model = SmallCNN().to(self.device)
+        self.model = network(variant).to(self.device)
         self.model.load_state_dict(torch.load(MODELS / f"{variant}_seed{seed}.pt", map_location=self.device))
         self.model.eval()
 
